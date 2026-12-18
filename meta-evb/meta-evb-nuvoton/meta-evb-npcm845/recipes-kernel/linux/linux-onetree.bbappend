@@ -9,6 +9,7 @@ SRC_URI:append = " file://i3c_mctp.cfg"
 
 # for af_mctp test
 SRC_URI:append = " file://mctp.cfg"
+SRC_URI:append = " file://mctp_vdm.cfg"
 
 SRC_URI:append = " file://nfs_cifs.cfg \
                  "
@@ -46,7 +47,7 @@ SRC_URI += "file://dts-arbel-npcm845/ \
             file://0028-hw-i2c-nuvoton-expose-bus-timeout-as-device-tree-pro.patch \
             file://0029-hw-i2c-nuvoton-log-bus-timeout-and-retries.patch \
             file://0030-Add-i2c-gpio-expander-driver-for-MSFT-FPGA.patch \
-	    file://0031-Fix_compilation_issue_kernel-v6.18.patch \
+            file://0031-Fix_compilation_issue_kernel-v6.18.patch \
             "
 SRC_URI:remove = "file://Enable_I3C.cfg"
 SRC_URI:remove = "file://CVE-2026-43078.patch"
@@ -56,6 +57,9 @@ SRC_URI:remove = "file://CVE-2026-64597.patch "
 do_configure:append (){
 
     cp ${UNPACKDIR}/dts-arbel-npcm845/nuvoton-npcm845-evb.dts ${S}/arch/arm64/boot/dts/nuvoton/
+    if [ "${MACHINE}" != "intel-npcm845" ]; then
+        cp ${UNPACKDIR}/dts-arbel-npcm845/openbmc-flash-layout-ami-evb-npcm-64.dtsi ${S}/arch/arm64/boot/dts/nuvoton/
+    fi
     cp -rf ${UNPACKDIR}/i3c-arbel-npcm845/drivers/i3c/* ${S}/drivers/i3c/
     cp -rf ${UNPACKDIR}/i3c-arbel-npcm845/include/linux/i3c/* ${S}/include/linux/i3c/
 }

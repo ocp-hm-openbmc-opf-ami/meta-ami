@@ -1,0 +1,297 @@
+From b7c4a8a314e27e90ece8b16c89569c1b01559a22 Mon Sep 17 00:00:00 2001
+From: owenkuo <owenkuo@ami.com>
+Date: Wed, 21 Oct 2026 20:51:49 +0800
+Subject: [PATCH 2/2] board: ibex_ast2700: Stop USB DMA on reset instead of
+ resetting USB IPs
+
+Resetting USB IPs while they are doing DMA may hang DRAMC/SLI and pollute
+DRAM on the next reboot. Stop the DMA from software, as done in
+aspeed-zephyr-project.
+
+- Add usb_dma_stop(), ported from the Zephyr mcu-runtime usb_dma_stop.c.
+  It stops the IO-die USB2 port C/D EHCI, UHCI1 and port C/D vHUB, and runs
+  right after EXTRST, before SLI/DRAM/USB init. Only BMC-owned controllers
+  whose clock/reset are up are touched. xHCI A/B are not handled, as in
+  Zephyr, since BootMCU cannot reach them (u-boot 6bf6635d covers them).
+
+Ported from aspeed-zephyr-project commit 4b6460f3 ("Add USB
+EHCI/XHCI/UHCI/VHUB DMA stop").
+
+Upstream-Status: Backport [aspeed-zephyr-project commit 4b6460f3]
+
+Co-authored-by: Copilot <223556219+Copilot@users.noreply.github.com>
+---
+ .../include/asm/arch-ast2700/usb_dma_stop.h   |  11 +
+ board/aspeed/ibex_ast2700/Makefile            |   3 +-
+ board/aspeed/ibex_ast2700/ibex_ast2700.c      |   2 +
+ board/aspeed/ibex_ast2700/usb_dma_stop.c      | 210 ++++++++++++++++++
+ 4 files changed, 225 insertions(+), 1 deletion(-)
+ create mode 100644 arch/riscv/include/asm/arch-ast2700/usb_dma_stop.h
+ create mode 100644 board/aspeed/ibex_ast2700/usb_dma_stop.c
+
+diff --git a/arch/riscv/include/asm/arch-ast2700/usb_dma_stop.h b/arch/riscv/include/asm/arch-ast2700/usb_dma_stop.h
+new file mode 100644
+index 0000000000..7ac06f37f4
+--- /dev/null
++++ b/arch/riscv/include/asm/arch-ast2700/usb_dma_stop.h
+@@ -0,0 +1,11 @@
++/* SPDX-License-Identifier: GPL-2.0+ */
++/*
++ * Copyright (c) Aspeed Technology Inc.
++ */
++
++#ifndef _ASM_ARCH_USB_DMA_STOP_H_
++#define _ASM_ARCH_USB_DMA_STOP_H_
++
++int usb_dma_stop(void);
++
++#endif /* _ASM_ARCH_USB_DMA_STOP_H_ */
+diff --git a/board/aspeed/ibex_ast2700/Makefile b/board/aspeed/ibex_ast2700/Makefile
+index 1d912e5ea3..fd7fd4736e 100644
+--- a/board/aspeed/ibex_ast2700/Makefile
++++ b/board/aspeed/ibex_ast2700/Makefile
+@@ -4,6 +4,7 @@ obj-$(CONFIG_TARGET_ASPEED_AST2700) += ibex_ast2700.o   \
+ 					abr.o           \
+ 					ssp_tsp.o       \
+ 					extrst.o		\
+-					sys_policy.o
++					sys_policy.o	\
++					usb_dma_stop.o
+ 
+ obj-$(CONFIG_ASPEED_EXPORT_LOADER) += loader.o
+diff --git a/board/aspeed/ibex_ast2700/ibex_ast2700.c b/board/aspeed/ibex_ast2700/ibex_ast2700.c
+index 40b25f3f1e..8a24a0bbcc 100644
+--- a/board/aspeed/ibex_ast2700/ibex_ast2700.c
++++ b/board/aspeed/ibex_ast2700/ibex_ast2700.c
+@@ -20,6 +20,7 @@
+ #include <asm/arch/spi.h>
+ #include <asm/arch/sys_policy.h>
+ #include <asm/arch/usb_ast2700.h>
++#include <asm/arch/usb_dma_stop.h>
+ #include <asm/arch/wdt.h>
+ #include <asm/arch/ssp_tsp_ast2700.h>
+ #include <linux/bitfield.h>
+@@ -639,6 +640,7 @@ struct init_callback board_init_seq[] = {
+ 	{"WDT",		wdt_init},
+ 	{"OTP",		otp_init},
+ 	{"EXTRST",	extrst_mask_init},
++	{"USBDMA",	usb_dma_stop},
+ 	{"STOR",	ast_loader_init},
+ 	{"SLI1",	sli1_init},
+ 	{"DP",		dp_init},
+diff --git a/board/aspeed/ibex_ast2700/usb_dma_stop.c b/board/aspeed/ibex_ast2700/usb_dma_stop.c
+new file mode 100644
+index 0000000000..423b696a4f
+--- /dev/null
++++ b/board/aspeed/ibex_ast2700/usb_dma_stop.c
+@@ -0,0 +1,210 @@
++// SPDX-License-Identifier: GPL-2.0+
++/*
++ * Copyright (c) Aspeed Technology Inc.
++ *
++ * Stop the DMA of the IO-die USB2 controllers (port C/D EHCI, UHCI1 and
++ * port C/D vHUB) from software, so that they no longer have to be reset
++ * (WDT/EXTRST) in the middle of a transfer, which may hang DRAMC/SLI or
++ * pollute DRAM on the next boot.
++ *
++ * Ported from aspeed-zephyr-project apps/mcu-runtime/soc/ast2700/
++ * usb_dma_stop.c. xHCI A/B are not handled here: they are not reachable
++ * from BootMCU (see u-boot "Stop xHCI DMA in board_init" for that part).
++ */
++
++#include <common.h>
++#include <asm/io.h>
++#include <asm/arch/platform.h>
++#include <asm/arch/scu_ast2700.h>
++#include <asm/arch/usb_dma_stop.h>
++#include <linux/bitops.h>
++#include <linux/delay.h>
++#include <linux/errno.h>
++
++#define USB_POLL_STEP_US		10
++
++/* SCU1 0x3b0: USBC/USBD function select, bit 1 set means vHUB is bypassed */
++#define SCU1_USB_CTRL_USBC_SHIFT	0
++#define SCU1_USB_CTRL_USBD_SHIFT	2
++#define SCU1_USB_CTRL_SEL_MASK		0x3
++#define SCU1_USB_CTRL_SEL_EHCI		2
++#define SCU1_USB_CTRL_SEL_VHUB_BYPASS	BIT(1)
++
++#define SCU1_CLKGATE2_UHCI		BIT(12)
++#define SCU1_CLKGATE2_USB2C		BIT(17)
++#define SCU1_CLKGATE2_USB2D		BIT(18)
++#define SCU1_RSTCTL2_UHCI		BIT(25)
++#define SCU1_RSTCTL2_USB2C		BIT(27)
++#define SCU1_RSTCTL2_USB2D		BIT(29)
++
++#define ASPEED_EHCI2_BASE		0x14121000	/* Port C */
++#define ASPEED_EHCI3_BASE		0x14123000	/* Port D */
++#define ASPEED_UHCI1_BASE		0x14110000	/* Port C/D */
++#define ASPEED_VHUBC_BASE		0x14120000
++#define ASPEED_VHUBD_BASE		0x14122000
++
++/* EHCI operational registers start at CAPLENGTH bytes past the base */
++#define HC_CAPLENGTH_MASK		GENMASK(7, 0)
++#define HC_USBCMD			0x00
++#define HC_USBSTS			0x04
++#define HC_USBINTR			0x08
++#define EHCI_CMD_RUN			BIT(0)
++#define EHCI_CMD_PSE			BIT(4)
++#define EHCI_CMD_ASE			BIT(5)
++#define EHCI_STS_HALT			BIT(12)
++#define EHCI_STS_PSS			BIT(14)
++#define EHCI_STS_ASS			BIT(15)
++
++/* Every (16-bit) UHCI register sits in its own 32-bit aligned slot */
++#define UHCI_USBCMD			0x00
++#define UHCI_USBCMD_RS			BIT(0)
++#define UHCI_USBSTS			0x04
++#define UHCI_STS_HCH			BIT(5)
++
++#define VHUB_CTRL			0x00
++#define VHUB_CTRL_UPSTREAM_CONNECT	BIT(0)
++#define VHUB_DEV_BLOCK_BASE		0x100
++#define VHUB_DEV_BLOCK_STRIDE		0x10
++#define VHUB_NUM_DEVS			7
++#define VHUB_DEV_EN_ENABLE_PORT		BIT(0)
++#define VHUB_EP_BLOCK_BASE		0x200
++#define VHUB_EP_BLOCK_STRIDE		0x10
++#define VHUB_NUM_GEN_EPS		21
++#define VHUB_EP_CFG_ENABLE		BIT(0)
++
++/* A controller to stop: whether it is on the data path and its clk/rst are up */
++struct usb_port {
++	u32 base;
++	bool owned;
++	bool active;
++};
++
++static int usb_reg_poll(u32 addr, u32 mask, u32 match, u32 timeout_us)
++{
++	while ((readl((void *)(ulong)addr) & mask) != match) {
++		if (timeout_us < USB_POLL_STEP_US)
++			return -ETIMEDOUT;
++		udelay(USB_POLL_STEP_US);
++		timeout_us -= USB_POLL_STEP_US;
++	}
++
++	return 0;
++}
++
++/*
++ * Touching a block whose clock is stopped or which is held in reset may
++ * wedge the bus, so check SCU1 before touching it.
++ */
++static bool usb_port_active(struct ast2700_scu1 *scu, u32 clk_bit, u32 rst_bit)
++{
++	return !(readl(&scu->clkgate_ctrl2) & clk_bit) &&
++	       !(readl(&scu->modrst2_ctrl) & rst_bit);
++}
++
++/*
++ * EHCI's Run/Stop can't be cleared directly: the async/periodic schedules
++ * have to be disabled and halted first (as Linux ehci_quiesce()/ehci_halt()).
++ */
++static int ehci_stop_port(u32 base)
++{
++	u32 caplen = readl((void *)(ulong)base) & HC_CAPLENGTH_MASK;
++	u32 op = base + caplen;
++	int ret = 0;
++
++	/* A controller that is not up yet reads caplen as 0 */
++	if (!caplen)
++		return -EIO;
++
++	writel(0, (void *)(ulong)(op + HC_USBINTR));
++
++	clrbits_le32(op + HC_USBCMD, EHCI_CMD_ASE | EHCI_CMD_PSE);
++	if (usb_reg_poll(op + HC_USBSTS, EHCI_STS_ASS | EHCI_STS_PSS, 0, 2000))
++		ret = -ETIMEDOUT;
++
++	clrbits_le32(op + HC_USBCMD, EHCI_CMD_RUN);
++	if (usb_reg_poll(op + HC_USBSTS, EHCI_STS_HALT, EHCI_STS_HALT, 2000))
++		ret = -ETIMEDOUT;
++
++	return ret;
++}
++
++/* No HCRESET here: that is a controller reset, not just a DMA stop */
++static int uhci_stop_port(u32 base)
++{
++	if (!(readl((void *)(ulong)(base + UHCI_USBCMD)) & UHCI_USBCMD_RS))
++		return 0;
++
++	clrbits_le32(base + UHCI_USBCMD, UHCI_USBCMD_RS);
++
++	return usb_reg_poll(base + UHCI_USBSTS, UHCI_STS_HCH, UHCI_STS_HCH, 2000);
++}
++
++/*
++ * Disable every downstream device port and generic endpoint, then drop the
++ * upstream connection, without resetting the vHUB.
++ */
++static int vhub_stop_port(u32 base)
++{
++	u32 i;
++
++	for (i = 0; i < VHUB_NUM_DEVS; i++)
++		clrbits_le32(base + VHUB_DEV_BLOCK_BASE + VHUB_DEV_BLOCK_STRIDE * i,
++			     VHUB_DEV_EN_ENABLE_PORT);
++
++	for (i = 0; i < VHUB_NUM_GEN_EPS; i++)
++		clrbits_le32(base + VHUB_EP_BLOCK_BASE + VHUB_EP_BLOCK_STRIDE * i,
++			     VHUB_EP_CFG_ENABLE);
++
++	clrbits_le32(base + VHUB_CTRL, VHUB_CTRL_UPSTREAM_CONNECT);
++
++	return 0;
++}
++
++static void usb_stop_ports(const char *ip, const struct usb_port *ports, int n,
++			   int (*stop)(u32 base))
++{
++	int i, ret;
++
++	for (i = 0; i < n; i++) {
++		if (!ports[i].owned || !ports[i].active)
++			continue;
++
++		ret = stop(ports[i].base);
++		if (ret)
++			printf("%s: %s@0x%08x stop failed (%d)\n", __func__, ip,
++			       ports[i].base, ret);
++	}
++}
++
++/*
++ * Ports C/D (IO die, SCU1) are reached over SLI, where resetting an IP
++ * during a DMA transfer may hang the link, so stop them before anything
++ * gets reset. Ports A/B (CPU die) are left to the reset masks.
++ */
++int usb_dma_stop(void)
++{
++	struct ast2700_scu1 *scu = (struct ast2700_scu1 *)ASPEED_IO_SCU_BASE;
++	u32 usb_ctrl = readl(&scu->usb_ctrl);
++	u32 usbc_sel = (usb_ctrl >> SCU1_USB_CTRL_USBC_SHIFT) & SCU1_USB_CTRL_SEL_MASK;
++	u32 usbd_sel = (usb_ctrl >> SCU1_USB_CTRL_USBD_SHIFT) & SCU1_USB_CTRL_SEL_MASK;
++	bool usbc_active = usb_port_active(scu, SCU1_CLKGATE2_USB2C, SCU1_RSTCTL2_USB2C);
++	bool usbd_active = usb_port_active(scu, SCU1_CLKGATE2_USB2D, SCU1_RSTCTL2_USB2D);
++	struct usb_port ehci[] = {
++		{ ASPEED_EHCI2_BASE, usbc_sel == SCU1_USB_CTRL_SEL_EHCI, usbc_active },
++		{ ASPEED_EHCI3_BASE, usbd_sel == SCU1_USB_CTRL_SEL_EHCI, usbd_active },
++	};
++	struct usb_port uhci[] = {
++		{ ASPEED_UHCI1_BASE, true,
++		  usb_port_active(scu, SCU1_CLKGATE2_UHCI, SCU1_RSTCTL2_UHCI) },
++	};
++	struct usb_port vhub[] = {
++		{ ASPEED_VHUBC_BASE, !(usbc_sel & SCU1_USB_CTRL_SEL_VHUB_BYPASS), usbc_active },
++		{ ASPEED_VHUBD_BASE, !(usbd_sel & SCU1_USB_CTRL_SEL_VHUB_BYPASS), usbd_active },
++	};
++
++	usb_stop_ports("EHCI", ehci, ARRAY_SIZE(ehci), ehci_stop_port);
++	usb_stop_ports("UHCI", uhci, ARRAY_SIZE(uhci), uhci_stop_port);
++	usb_stop_ports("VHUB", vhub, ARRAY_SIZE(vhub), vhub_stop_port);
++
++	return 0;
++}

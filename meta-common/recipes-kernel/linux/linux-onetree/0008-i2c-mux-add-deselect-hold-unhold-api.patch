@@ -1,0 +1,177 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShengHsiuHuang <ShengHsiuHuang@ami.com>
+Date: Tue, 5 May 2026 08:32:21 +0800
+Subject: [PATCH] i2c: mux: add i2c_mux_deselect_hold()/unhold() API
+
+Lets a caller holding the bus lock (e.g. I2C_LOCK_SEGMENT) suppress a
+mux child's auto-deselect() across a multi-transfer flow, even with
+"i2c-mux-idle-disconnect". Just a flag on i2c_mux_core.
+
+deselect_held is a refcount (atomic_t), not a plain bool: it lives on
+the shared i2c_mux_core, so distinct channels of the same mux chip
+each get their own hold()/unhold() pair, and deselect() is only
+re-armed once the last hold is dropped. A bool would let one
+channel's unhold() clear a still-active hold from another. Both
+entry points also verify the adapter is actually a mux-created child
+(by matching its algo->master_xfer/smbus_xfer against i2c-mux.c's own
+static functions) before treating algo_data as a struct i2c_mux_priv.
+
+i2c_mux_deselect_unhold() can always call deselect() directly, once
+the last hold drops, because the caller only ever holds
+I2C_LOCK_SEGMENT: that locks this mux's own mux_lock, never the
+parent bus itself, so even a mux_locked mux's deselect() (which does
+its own internal parent locking) can't self-deadlock against it.
+
+Upstream-Status: Inappropriate [AMI: driver changes]
+
+Signed-off-by: ShengHsiuHuang <ShengHsiuHuang@ami.com>
+---
+ drivers/i2c/i2c-mux.c   | 61 ++++++++++++++++++++++++++++++++++++++++---
+ include/linux/i2c-mux.h | 18 +++++++++++++
+ 2 files changed, 75 insertions(+), 4 deletions(-)
+
+diff --git a/drivers/i2c/i2c-mux.c b/drivers/i2c/i2c-mux.c
+index e156cfa54a8e..d23c744e2f2f 100644
+--- a/drivers/i2c/i2c-mux.c
++++ b/drivers/i2c/i2c-mux.c
+@@ -87,7 +87,7 @@ static int __i2c_mux_master_xfer(struct i2c_adapter *adap,
+ 	if (ret >= 0)
+ 		ret = __i2c_transfer(parent, msgs, num);
+ 	if (hold_msg != I2C_HOLD_MSG_SET) {
+-		if (muxc->deselect)
++		if (muxc->deselect && !atomic_read(&muxc->deselect_held))
+ 			muxc->deselect(muxc, priv->chan_id);
+ 		if (hold_msg == I2C_HOLD_MSG_RESET)
+ 			i2c_mux_unhold(muxc);
+@@ -126,7 +126,7 @@ static int i2c_mux_master_xfer(struct i2c_adapter *adap,
+ 	if (ret >= 0)
+ 		ret = i2c_transfer(parent, msgs, num);
+ 	if (hold_msg != I2C_HOLD_MSG_SET) {
+-		if (muxc->deselect)
++		if (muxc->deselect && !atomic_read(&muxc->deselect_held))
+ 			muxc->deselect(muxc, priv->chan_id);
+ 		if (hold_msg == I2C_HOLD_MSG_RESET)
+ 			i2c_mux_unhold(muxc);
+@@ -165,7 +165,7 @@ static int __i2c_mux_smbus_xfer(struct i2c_adapter *adap,
+ 		ret = __i2c_smbus_xfer(parent, addr, flags,
+ 				   read_write, command, size, data);
+ 	if (hold_msg != I2C_HOLD_MSG_SET) {
+-		if (muxc->deselect)
++		if (muxc->deselect && !atomic_read(&muxc->deselect_held))
+ 			muxc->deselect(muxc, priv->chan_id);
+ 		if (hold_msg == I2C_HOLD_MSG_RESET)
+ 			i2c_mux_unhold(muxc);
+@@ -205,7 +205,7 @@ static int i2c_mux_smbus_xfer(struct i2c_adapter *adap,
+ 		ret = i2c_smbus_xfer(parent, addr, flags,
+ 				 read_write, command, size, data);
+ 	if (hold_msg != I2C_HOLD_MSG_SET) {
+-		if (muxc->deselect)
++		if (muxc->deselect && !atomic_read(&muxc->deselect_held))
+ 			muxc->deselect(muxc, priv->chan_id);
+ 		if (hold_msg == I2C_HOLD_MSG_RESET)
+ 			i2c_mux_unhold(muxc);
+@@ -216,6 +216,59 @@ static int i2c_mux_smbus_xfer(struct i2c_adapter *adap,
+ 	return ret;
+ }
+ 
++/* True if adap is a mux child created by i2c_mux_add_adapter(), checked
++ * by matching master_xfer/smbus_xfer against this file's own statics.
++ */
++static bool i2c_adapter_is_mux_child(struct i2c_adapter *adap)
++{
++	return adap->algo &&
++	       (adap->algo->master_xfer == i2c_mux_master_xfer ||
++		adap->algo->master_xfer == __i2c_mux_master_xfer ||
++		adap->algo->smbus_xfer == i2c_mux_smbus_xfer ||
++		adap->algo->smbus_xfer == __i2c_mux_smbus_xfer);
++}
++
++/* See include/linux/i2c-mux.h for usage notes. */
++void i2c_mux_deselect_hold(struct i2c_adapter *adap)
++{
++	struct i2c_mux_priv *priv;
++
++	if (WARN_ON(!i2c_adapter_is_mux_child(adap)))
++		return;
++
++	priv = adap->algo_data;
++	atomic_inc(&priv->muxc->deselect_held);
++}
++EXPORT_SYMBOL_GPL(i2c_mux_deselect_hold);
++
++/* See include/linux/i2c-mux.h for usage notes. */
++void i2c_mux_deselect_unhold(struct i2c_adapter *adap)
++{
++	struct i2c_mux_priv *priv;
++	struct i2c_mux_core *muxc;
++
++	if (WARN_ON(!i2c_adapter_is_mux_child(adap)))
++		return;
++
++	priv = adap->algo_data;
++	muxc = priv->muxc;
++
++	/* Other concurrent holders (e.g. a sibling channel on the same
++	 * mux core) may still need deselect() suppressed; only act once
++	 * the last hold is released.
++	 */
++	if (atomic_dec_if_positive(&muxc->deselect_held) != 0)
++		return;
++
++	/* Caller holds only I2C_LOCK_SEGMENT here (this mux's own
++	 * mux_lock), never the parent bus itself, so a mux_locked
++	 * deselect()'s own internal parent locking can't self-deadlock.
++	 */
++	if (muxc->deselect)
++		muxc->deselect(muxc, priv->chan_id);
++}
++EXPORT_SYMBOL_GPL(i2c_mux_deselect_unhold);
++
+ /* Return the parent's functionality */
+ static u32 i2c_mux_functionality(struct i2c_adapter *adap)
+ {
+diff --git a/include/linux/i2c-mux.h b/include/linux/i2c-mux.h
+index 476ffcaf7247..10464b3d1b06 100644
+--- a/include/linux/i2c-mux.h
++++ b/include/linux/i2c-mux.h
+@@ -13,6 +13,7 @@
+ 
+ #ifdef __KERNEL__
+ 
++#include <linux/atomic.h>
+ #include <linux/bitops.h>
+ #include <linux/workqueue.h>
+ 
+@@ -23,6 +24,11 @@ struct i2c_mux_core {
+ 	unsigned int arbitrator:1;
+ 	unsigned int gate:1;
+ 
++	/* Refcount of active i2c_mux_deselect_hold() callers; deselect()
++	 * only runs again once it drops to zero.
++	 */
++	atomic_t deselect_held;
++
+ 	void *priv;
+ 
+ 	int (*select)(struct i2c_mux_core *, u32 chan_id);
+@@ -43,6 +49,18 @@ struct i2c_mux_core *i2c_mux_alloc(struct i2c_adapter *parent,
+ 				   int (*select)(struct i2c_mux_core *, u32),
+ 				   int (*deselect)(struct i2c_mux_core *, u32));
+ 
++/*
++ * Suppress a mux child's auto-deselect() across a multi-transfer flow.
++ * Caller must hold i2c_lock_bus(..., I2C_LOCK_SEGMENT) throughout: that
++ * only takes this mux's own lock, never the parent bus itself, so
++ * i2c_mux_deselect_unhold() can always call deselect() directly once
++ * the last hold drops -- even for a mux_locked mux, whose deselect()
++ * does its own internal parent locking and would otherwise deadlock
++ * if the caller already held that same lock.
++ */
++void i2c_mux_deselect_hold(struct i2c_adapter *adap);
++void i2c_mux_deselect_unhold(struct i2c_adapter *adap);
++
+ /* flags for i2c_mux_alloc */
+ #define I2C_MUX_LOCKED     BIT(0)
+ #define I2C_MUX_ARBITRATOR BIT(1)
+-- 
+2.34.1

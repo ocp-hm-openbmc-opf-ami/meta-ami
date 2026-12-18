@@ -1,0 +1,220 @@
+From c642d095ae49b883ac344b64572bb7fe8acf1d34 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Leon=20Lin=20=28=E6=9E=97=E5=BD=A5=E5=BB=B7=29?=
+ <leonlin@ami.com>
+Date: Wed, 5 Aug 2026 19:21:38 +0800
+Subject: [PATCH] openssllib: fix cross-toolchain/static-lib build for OpenBMC
+ ARM target
+
+libspdm 4.0.0-rc's os_stub/openssllib/CMakeLists.txt builds OpenSSL via
+ExternalProject_Add, invoking OpenSSL's own "Configure && make" as a raw
+bash command that bypasses CMake's normal per-target build-rule flag
+injection and static/shared-library selection logic. Two distinct bugs
+surfaced when actually compiling (not just patch-applying) this file for
+this project's OpenBMC ARM (armv7ahf-vfpv4d16) cross-toolchain:
+
+1. Missing cross-compile ABI/sysroot flags (fixed via OPENSSL_CFLAGS)
+
+   Upstream sources OPENSSL_CC/OPENSSL_CFLAGS from a bare
+   CMAKE_C_COMPILER and "-O2", dropping all cross-toolchain ABI/sysroot
+   flags (-march/-mfpu/-mfloat-abi/--sysroot). This produces a broken
+   multilib selection on this project's toolchain:
+     - Without --sysroot, gcc's own <limits.h> wrapper recurses into the
+       native/build machine's system headers instead of the target
+       sysroot's: "fatal error: limits.h: No such file or directory".
+     - Even after fixing --sysroot, without -mfloat-abi=hard/-march/-mfpu
+       matching the target, gcc silently selects the wrong (soft-float)
+       multilib, which this sysroot does not ship stubs for: "fatal
+       error: gnu/stubs-soft.h: No such file or directory".
+
+   CMAKE_C_FLAGS (set by toolchain.cmake) does carry the needed
+   ABI/sysroot flags, but by the time this subdirectory is processed it
+   also carries this project's own strict, project-wide flags appended by
+   the top-level CMakeLists.txt's OPENBMC_GCC toolchain branch:
+   "-Werror" (and variants) and "-std=c99". Reusing CMAKE_C_FLAGS
+   unmodified is unsafe for vendored, unmodified OpenSSL source:
+     - "-Werror*" escalates ordinary warnings to hard errors in OpenSSL
+       code that isn't warning-clean under this project's own policy
+       (e.g. implicit-declaration warnings for fileno/fdopen in
+       apps/lib/apps.c).
+     - "-std=c99" (strict ISO C99, __STRICT_ANSI__) hides POSIX
+       declarations in glibc headers unless _POSIX_C_SOURCE/
+       _DEFAULT_SOURCE is separately defined, e.g. `struct timespec` in
+       <time.h>, used by OpenSSL's crypto/sleep.c: "error: storage size
+       of 'ts' isn't known".
+   (bitbake's exported $ENV{CC} was also considered as a flag source, but
+   empirically CMake's own compiler-detection machinery
+   (CMakeDetermineCCompiler.cmake) resolves $ENV{CC} down to just the
+   absolute compiler path by the time add_subdirectory() reaches this
+   file, losing all ABI/sysroot flags -- so it is not usable here.)
+
+   Fix: take CMAKE_C_FLAGS, strip only the "-Werror*" and "-std=c99"
+   tokens (keeping ABI/sysroot/hardening flags and even -Wall, which is
+   harmless without -Werror), and append it to OPENSSL_CFLAGS. Separately,
+   also explicitly pass -Wno-error=implicit-function-declaration,
+   -Wno-error=int-conversion and -Wno-error=incompatible-pointer-types:
+   GCC 14+ makes these hard errors by default in C mode (independent of
+   any -Werror flag, as part of tightening C23 conformance), and this
+   vendored/unmodified OpenSSL source still relies on a few POSIX
+   functions (fileno/fdopen) being implicitly declared.
+
+   Also fix a related quoting bug: OPENSSL_CC now legitimately contains
+   embedded spaces (compiler name + flags in general), so the
+   "CC=${OPENSSL_CC}" assignment in the configure invocation must be
+   quoted (CC='${OPENSSL_CC}', matching the existing
+   CFLAGS='${OPENSSL_CFLAGS}' style) -- otherwise the shell would
+   word-split it and try to execute the second word as a command.
+
+2. Static library selection doesn't recognize the OPENBMC_GCC toolchain
+
+   This file selects OPENSSL_LIBRARY_TYPE=STATIC only when
+   TOOLCHAIN STREQUAL "NONE", else SHARED. Patch 0001
+   (pqc-4.0.0-rc-rebase) introduces a new "OPENBMC_GCC" TOOLCHAIN value
+   for this project's OpenBMC ARM cross-toolchain, but only updates the
+   warning-flags branch in the top-level CMakeLists.txt -- it never
+   updates this static-vs-shared selection here, so OPENBMC_GCC falls
+   into the SHARED branch.
+
+   This is wrong for this project: the top-level CMakeLists.txt
+   (~line 1344) unconditionally installs the vendored OpenSSL build's
+   IMPORTED_LOCATION as "libspdm_crypto_pqc.a" for the libspdm-staticdev
+   package, which requires a real static archive. With
+   OPENSSL_LIBRARY_TYPE=SHARED, IMPORTED_LOCATION instead resolves to
+   libcrypto.so.3 (an ELF shared object, merely renamed with a ".a"
+   extension), which fails Yocto's packaging QA (do_package_qa) with
+   "requires ld-linux-armhf.so.3(...)" / "requires libc.so.6(...)"
+   errors, since a static archive must not carry dynamic-linker
+   dependencies.
+
+   Fix: treat OPENBMC_GCC the same as NONE in this check, so OpenSSL is
+   built as a real static library, matching what the install() rule
+   actually expects.
+
+Both fixes are no-ops for native/non-cross, non-OpenBMC builds (e.g.
+validating PQC support against DMTF's spdm-emu on x64), where
+CMAKE_C_FLAGS has no sysroot/ABI flags to contribute and TOOLCHAIN is
+never "OPENBMC_GCC".
+
+Verified via a real `bitbake libspdm -c cleansstate && bitbake libspdm`
+build for the armv7ahf-vfpv4d16-openbmc-linux-gnueabi target: do_compile,
+do_install, do_package, do_package_qa, and do_populate_sysroot all now
+succeed end-to-end (previously do_compile failed at the first OpenSSL
+translation unit).
+
+Upstream-Status: Inappropriate [AMI specific change]
+
+---
+ os_stub/openssllib/CMakeLists.txt | 85 +++++++++++++++++++++++++++++--
+ 1 file changed, 82 insertions(+), 3 deletions(-)
+
+diff --git a/os_stub/openssllib/CMakeLists.txt b/os_stub/openssllib/CMakeLists.txt
+index fb0ad54b..740c4886 100644
+--- a/os_stub/openssllib/CMakeLists.txt
++++ b/os_stub/openssllib/CMakeLists.txt
+@@ -56,10 +56,27 @@ else()
+ endif()
+ 
+ # Build shared library when TOOLCHAIN is not NONE, otherwise build static library
+-if(TOOLCHAIN STREQUAL "NONE")
++#
++# AMI/OpenBMC fix: patch 0001 (pqc-4.0.0-rc-rebase) introduces a new
++# "OPENBMC_GCC" TOOLCHAIN value for the OpenBMC ARM cross-toolchain, but
++# only updates the warning-flags branch in the top-level CMakeLists.txt --
++# it never updates this static-vs-shared selection, so OPENBMC_GCC falls
++# into the `else()` (SHARED) branch below. This is wrong for this project:
++# further down (top-level CMakeLists.txt, ~line 1344) the vendored OpenSSL
++# build's IMPORTED_LOCATION is unconditionally installed as
++# "libspdm_crypto_pqc.a" for the libspdm-staticdev package, which requires
++# a real static archive. With OPENSSL_LIBRARY_TYPE=SHARED, this
++# IMPORTED_LOCATION instead resolves to libcrypto.so.3 (an ELF shared
++# object, merely renamed with a ".a" extension), which fails Yocto's
++# packaging QA (do_package_qa) with "requires ld-linux-armhf.so.3(...)" /
++# "requires libc.so.6(...)" errors, since a static archive must not carry
++# dynamic-linker dependencies. Treat OPENBMC_GCC like NONE here so OpenSSL
++# is built as a real static library, matching what the install() rule
++# actually expects.
++if(TOOLCHAIN STREQUAL "NONE" OR TOOLCHAIN STREQUAL "OPENBMC_GCC")
+     set(OPENSSL_SHARED_OPTION "no-shared")
+     set(OPENSSL_LIBRARY_TYPE "STATIC")
+-    message(STATUS "Building OpenSSL as static library (TOOLCHAIN=NONE)")
++    message(STATUS "Building OpenSSL as static library (TOOLCHAIN=${TOOLCHAIN})")
+ else()
+     set(OPENSSL_SHARED_OPTION "shared")
+     set(OPENSSL_LIBRARY_TYPE "SHARED")
+@@ -76,6 +93,68 @@ set(OPENSSL_CONFIGURE_OPTIONS
+ set(OPENSSL_CC ${CMAKE_C_COMPILER})
+ set(OPENSSL_CFLAGS "-O2")
+ 
++# AMI/OpenBMC cross-compile fix: OpenSSL is built out-of-tree via
++# ExternalProject_Add's raw "Configure && make" invocation, which bypasses
++# CMake's normal per-target compile-rule flag injection entirely. Using a
++# bare CMAKE_C_COMPILER/CFLAGS here (as upstream does) drops all
++# cross-toolchain ABI/sysroot flags (-march/-mfpu/-mfloat-abi/--sysroot),
++# which on this project's toolchain produces a broken multilib selection:
++# OpenSSL's C library headers resolve to the wrong (soft-float, no
++# --sysroot) gcc search path, causing "fatal error: limits.h: No such file
++# or directory" and later "fatal error: gnu/stubs-soft.h: No such file or
++# directory".
++#
++# CMAKE_C_FLAGS does carry the needed ABI/sysroot flags (set by
++# toolchain.cmake), but by the time this subdirectory is processed it also
++# carries this project's own strict project-wide warning flags (-Wall
++# -Werror -Wno-array-bounds, etc., appended by the top-level
++# CMakeLists.txt's OPENBMC_GCC toolchain branch). Reusing CMAKE_C_FLAGS
++# unmodified caused spurious -Werror-escalated build failures in vendored,
++# unmodified OpenSSL source (e.g. implicit-declaration errors for
++# fileno/fdopen in apps/lib/apps.c) that have nothing to do with the actual
++# cross-compile problem being solved here.
++#
++# (Note: bitbake's exported $ENV{CC} was also considered as a flag source,
++# but empirically CMake's own compiler-detection machinery
++# (CMakeDetermineCCompiler.cmake) resolves $ENV{CC} down to just the
++# absolute compiler path by the time add_subdirectory() reaches this file,
++# losing all ABI/sysroot flags -- so it is not a reliable source here.)
++#
++# So: take CMAKE_C_FLAGS, but strip the tokens that are inappropriate for
++# building vendored, unmodified third-party OpenSSL source:
++#  - "-Werror*" (bare -Werror, -Werror=..., -Werror-...): libspdm's own
++#    project-wide warnings-as-errors policy, not applicable to OpenSSL.
++#  - "-std=c99" (strict ISO C99, no GNU/POSIX extensions): libspdm's own
++#    project standard. Under strict -std=c99 (which defines
++#    __STRICT_ANSI__), glibc hides POSIX declarations (e.g. `struct
++#    timespec` in <time.h>, used by OpenSSL's crypto/sleep.c) unless
++#    _POSIX_C_SOURCE/_DEFAULT_SOURCE is separately defined; dropping this
++#    flag lets OpenSSL's own Configure-selected default C dialect apply
++#    (which does not have this restriction), producing
++#    "error: storage size of 'ts' isn't known" otherwise.
++# Everything else (ABI: -march/-mfpu/-mfloat-abi, --sysroot, hardening
++# flags, -Wall) is kept. This is a no-op for native/non-cross builds (e.g.
++# validating PQC support against DMTF's spdm-emu on x64), where
++# CMAKE_C_FLAGS simply has no sysroot/ABI flags to contribute.
++if(CMAKE_C_FLAGS)
++    set(_openssl_extra_cflags "${CMAKE_C_FLAGS}")
++    string(REGEX REPLACE "-Werror[^ ]*" "" _openssl_extra_cflags "${_openssl_extra_cflags}")
++    string(REGEX REPLACE "-std=c99" "" _openssl_extra_cflags "${_openssl_extra_cflags}")
++    set(OPENSSL_CFLAGS "${OPENSSL_CFLAGS} ${_openssl_extra_cflags}")
++endif()
++
++# Separately: GCC 14+ changed -Wimplicit-function-declaration (and the
++# related -Wint-conversion / -Wincompatible-pointer-types, which cascade
++# from it once a function is implicitly declared int-returning) from
++# warnings into hard errors by default in C mode, as part of tightening
++# C23 conformance. This vendored/unmodified OpenSSL source
++# (apps/lib/apps.c) still relies on implicit declarations of a few POSIX
++# functions (fileno/fdopen) that are only visible with certain
++# feature-test-macro combinations, and is not something we should patch in
++# third-party vendored code. Explicitly downgrade these back to
++# non-fatal warnings for the OpenSSL sub-build only.
++set(OPENSSL_CFLAGS "${OPENSSL_CFLAGS} -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-pointer-types")
++
+     set(OPENSSL_LIB_DIR "${OPENSSL_INSTALL_DIR}/lib")
+ list(APPEND OPENSSL_CONFIGURE_OPTIONS --libdir=lib)
+ 
+@@ -141,7 +220,7 @@ else()
+             cd ${OPENSSL_SOURCE_DIR} && \
+             make distclean 2>/dev/null || true && \
+             cd ${CMAKE_CURRENT_BINARY_DIR}/openssl-build/src/openssl_external-build && \
+-            CC=${OPENSSL_CC} CFLAGS='${OPENSSL_CFLAGS}' \
++            CC='${OPENSSL_CC}' CFLAGS='${OPENSSL_CFLAGS}' \
+             ${OPENSSL_CONFIGURE_SCRIPT} ${OPENSSL_ARCH} ${OPENSSL_CONFIGURE_OPTIONS_STR}"
+     )
+     set(OPENSSL_BUILD_CMD ${OPENSSL_MAKE})

@@ -361,17 +361,30 @@ get_pushuri_targets() {
   local new_obj="$(_current_img_obj)"
   local svc="xyz.openbmc_project.Software.BMC.Updater"
   local obj="/xyz/openbmc_project/software/$new_obj"
+  local fallback_obj="/xyz/openbmc_project/software"
   local iface="xyz.openbmc_project.Software.FirmwareUpdateTarget"
+  local prop="HttpPushUriTargets"
+
+  FWUPD_PUSHURI_FALLBACK_USED=0
+  export FWUPD_PUSHURI_FALLBACK_USED
+
+  if ! busctl get-property "$svc" "$obj" "$iface" "$prop" >/dev/null 2>&1; then
+    debug_log "Push-URI property not present on $obj, falling back to $fallback_obj"
+    obj="$fallback_obj"
+    FWUPD_PUSHURI_FALLBACK_USED=1
+    export FWUPD_PUSHURI_FALLBACK_USED
+  fi
 
   local raw
   raw="$(
-    busctl get-property "$svc" "$obj" "$iface" HttpPushUriTargets 2>/dev/null \
+    busctl get-property "$svc" "$obj" "$iface" "$prop" 2>/dev/null \
       | awk -F'"' '{for(i=2;i<=NF;i+=2) print $i}' \
       | xargs -n1 basename 2>/dev/null \
       | sort -u | tr '\n' ' ' | awk '{$1=$1;print}'
   )"
 
   log "Push-URI targets (raw): ${raw:-<none>}"
+  clear_pushuri_target_and_busy_status
   printf "%s\n" "${raw}"
 }
 
@@ -424,6 +437,11 @@ filter_targets_by_manifest_purpose() {
 
 # Clear Push-URI targets and busy status
 clear_pushuri_target_and_busy_status() {
+  if [ "${FWUPD_PUSHURI_FALLBACK_USED:-0}" != "1" ]; then
+    debug_log "Skipping Push-URI clear: fallback object was not used"
+    return 0
+  fi
+
   local svc="xyz.openbmc_project.Software.BMC.Updater"
   local obj="/xyz/openbmc_project/software"
   local iface="xyz.openbmc_project.Software.FirmwareUpdateTarget"

@@ -1,0 +1,493 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShengHsiuHuang <ShengHsiuHuang@ami.com>
+Date: Wed, 16 Sep 2026 00:00:00 +0800
+Subject: [PATCH] driver: soc: nuvoton: add MCTP-over-MMBI cerberus mailbox
+ driver
+
+Provides a driver to access MCTP devices over mailbox interface with an
+MMBI binding.
+
+Upstream-Status: Inappropriate [vendor-specific feature]
+
+Signed-off-by: ShengHsiuHuang <ShengHsiuHuang@ami.com>
+---
+ drivers/soc/nuvoton/Kconfig             |  13 +
+ drivers/soc/nuvoton/Makefile            |   1 +
+ drivers/soc/nuvoton/npcm-cerberus-mmbi.c | 430 +++++++++++++++++++++++++++
+ 3 files changed, 444 insertions(+)
+ create mode 100644 drivers/soc/nuvoton/npcm-cerberus-mmbi.c
+
+diff --git a/drivers/soc/nuvoton/Kconfig b/drivers/soc/nuvoton/Kconfig
+index 648f4a926ed9..8a2c6e3f1b4d 100644
+--- a/drivers/soc/nuvoton/Kconfig
++++ b/drivers/soc/nuvoton/Kconfig
+@@ -32,6 +32,19 @@ config NPCM_MCTP_MBOX_CERBERUS
+ 	  processors on the BMC such as TIP and CP which talk MCTP protocol.
+  	  Select Y here if you want to use NPCM mailbox controller.
+ 
++config NPCM_MCTP_MBOX_MMBI_CERBERUS
++	tristate "NPCM MCTP over Mailbox interface with MMBI binding"
++	depends on ARCH_NPCM || COMPILE_TEST
++	depends on MAILBOX
++	depends on !NPCM_MBOX_CERBERUS
++	depends on !NPCM_MCTP_MBOX_CERBERUS
++	help
++	  Provides a driver to access MCTP devices over mailbox interface with an
++	  MMBI binding.
++	  It is used to send message between the Core processor and other
++	  processors on the BMC such as TIP and CP which talk MCTP protocol.
++	  Select Y here if you want to use NPCM mailbox controller.
++
+ 
+ config WPCM450_SOC
+ 	tristate "Nuvoton WPCM450 SoC driver"
+diff --git a/drivers/soc/nuvoton/Makefile b/drivers/soc/nuvoton/Makefile
+index 73889f3e5eca..a6d1a2e9c3f8 100644
+--- a/drivers/soc/nuvoton/Makefile
++++ b/drivers/soc/nuvoton/Makefile
+@@ -2,6 +2,7 @@
+ obj-$(CONFIG_NPCM_BPC)		+= npcm-bpc.o
+ obj-$(CONFIG_NPCM_MBOX_CERBERUS) += npcm-cerberus.o
+ obj-$(CONFIG_NPCM_MCTP_MBOX_CERBERUS) += npcm-cerberus-mctp.o
++obj-$(CONFIG_NPCM_MCTP_MBOX_MMBI_CERBERUS) += npcm-cerberus-mmbi.o
+ obj-$(CONFIG_WPCM450_SOC)	+= wpcm450-soc.o
+ obj-$(CONFIG_NPCM_SERIAL_PORT_CONTROL) += npcm-sp-ctrl.o
+ obj-$(CONFIG_NPCM_ESPI_MMBI) += npcm-espi-mmbi.o
+diff --git a/drivers/soc/nuvoton/npcm-cerberus-mmbi.c b/drivers/soc/nuvoton/npcm-cerberus-mmbi.c
+new file mode 100644
+index 000000000000..b8b6a1f4c9d1
+--- /dev/null
++++ b/drivers/soc/nuvoton/npcm-cerberus-mmbi.c
+@@ -0,0 +1,430 @@
++// SPDX-License-Identifier: GPL-2.0
++// Copyright (c) 2026, American Megatrends International LLC
++/*
++ * This driver provides an MMBI MCTP transport binding for a cerberus MCTP
++ * endpoint communication over the NPCM mailbox.
++ */
++
++#define pr_fmt(fmt) "cerberus-mctp-mmbi: " fmt
++
++#include <linux/errno.h>
++#include <linux/init.h>
++#include <linux/kernel.h>
++#include <linux/module.h>
++#include <linux/mailbox_client.h>
++#include <linux/of_device.h>
++#include <linux/of_address.h>
++#include <linux/platform_device.h>
++#include <linux/slab.h>
++#include <linux/if_arp.h>
++#include <net/mctp.h>
++
++#define CREATE_TRACE_POINTS
++#include "trace-mctp-mbox.h"
++
++/* MMBI wire header: protocol type in bits[31:24], length in bits[23:0] */
++struct mctp_mmbi_hdr {
++	__le32 data;
++};
++
++#define MCTP_MMBI_PROTO_MCTP 0x01
++#define MCTP_MMBI_LEN_MASK 0x00ffffffu
++
++static inline void mctp_mmbi_hdr_set(struct mctp_mmbi_hdr *hdr, u8 type, u32 len)
++{
++	hdr->data = cpu_to_le32(((u32)type << 24) | (len & MCTP_MMBI_LEN_MASK));
++}
++
++static inline u8 mctp_mmbi_hdr_type(const struct mctp_mmbi_hdr *hdr)
++{
++	return le32_to_cpu(hdr->data) >> 24;
++}
++
++static inline u32 mctp_mmbi_hdr_len(const struct mctp_mmbi_hdr *hdr)
++{
++	return le32_to_cpu(hdr->data) & MCTP_MMBI_LEN_MASK;
++}
++
++#define MCTP_MMBI_MINMTU (64 + 4)
++#define MCTP_MMBI_MAXMTU (1024 * 1024)
++
++/* Sufficient for 64kB at min mtu */
++#define MCTP_MMBI_TX_QUEUE_LEN 1100
++
++/**
++ * struct mbx_shmem - mbx channel's shmem info
++ *
++ * @off: IO memory offset address of shmem
++ * @size: Size of the shmem region
++ */
++struct mbx_shmem {
++	u8 __iomem *off;
++	size_t size;
++};
++
++/* struct mctp_cerberus_mmbi_dev - The private cerberus MMBI netdev structure
++ *
++ * @ndev: Reference to netdev structure
++ * @pdev: Reference to platform device
++ * @cl: Cerberus mbox client info
++ * @chan: Mailbox channel info
++ * @rd_win: Mailbox shmem read window
++ * @wr_win: Mailbox shmem write window
++ * @tx_work: Work struct for outbound pkt transfer
++ * @rx_scratch: Staging buf for incoming packets, allocated to scratch_size
++ * @tx_scratch: Staging buf for out going packets, allocated to scratch_size
++ * @scratch_size: Size of rx_scratch/tx_scratch, capped to MCTP_MMBI_MAXMTU
++ * @cmd: TIP mailbox dispatch cmd, read from the "mboxes" cmd cell
++ */
++struct mctp_cerberus_mmbi_dev {
++	struct net_device *ndev;
++	struct platform_device *pdev;
++	struct mbox_client cl;
++	struct mbox_chan *chan;
++	struct mbx_shmem rd_win;
++	struct mbx_shmem wr_win;
++	spinlock_t lock;
++	struct work_struct tx_work;
++	u8 *rx_scratch;
++	u8 *tx_scratch;
++	size_t scratch_size;
++	u32 cmd;
++};
++
++static void mctp_mmbi_tx_work(struct work_struct *work)
++{
++	struct mctp_cerberus_mmbi_dev *cdev =
++		container_of(work, struct mctp_cerberus_mmbi_dev, tx_work);
++	struct net_device *ndev = cdev->ndev;
++	int ret;
++
++	/* Ring the doorbell (Blocking call) and wait for the data
++	 * to be received by TIP.
++	 */
++	ret = mbox_send_message(cdev->chan, (void *)(unsigned long)cdev->cmd);
++	if (ret < 0)
++		dev_err(&cdev->pdev->dev,
++			"mbox doorbell cmd 0x%x send failed: %d\n",
++			cdev->cmd, ret);
++	else
++		dev_info(&cdev->pdev->dev,
++			 "mbox doorbell cmd 0x%x acked by TIP (ret=%d)\n",
++			 cdev->cmd, ret);
++
++	netif_wake_queue(ndev);
++}
++
++static netdev_tx_t mctp_cerberus_mmbi_start_xmit(struct sk_buff *skb,
++						 struct net_device *ndev)
++{
++	struct mctp_cerberus_mmbi_dev *cdev = netdev_priv(ndev);
++	struct platform_device *pdev = cdev->pdev;
++	struct device *dev = &pdev->dev;
++	struct mctp_mmbi_hdr hdr;
++	size_t frame_len = sizeof(hdr) + skb->len;
++
++	netif_stop_queue(ndev);
++
++	if (frame_len > cdev->scratch_size) {
++		ndev->stats.tx_errors++;
++		ndev->stats.tx_dropped++;
++		dev_warn_ratelimited(dev, "tx len %u exceeds max mtu %zu\n",
++				     skb->len, cdev->scratch_size - sizeof(hdr));
++		netif_wake_queue(ndev);
++		goto out;
++	}
++
++	mctp_mmbi_hdr_set(&hdr, MCTP_MMBI_PROTO_MCTP, skb->len);
++	memcpy(cdev->tx_scratch, &hdr, sizeof(hdr));
++	skb_copy_bits(skb, 0, cdev->tx_scratch + sizeof(hdr), skb->len);
++
++	memcpy_toio(cdev->wr_win.off, cdev->tx_scratch, frame_len);
++
++	if (trace_mctp_mbox_tx_enabled())
++		trace_mctp_mbox_tx(dev, cdev->tx_scratch, frame_len);
++
++	schedule_work(&cdev->tx_work);
++
++	ndev->stats.tx_bytes += skb->len;
++	ndev->stats.tx_packets++;
++
++out:
++	kfree_skb(skb);
++	return NETDEV_TX_OK;
++}
++
++static void mctp_cerberus_mmbi_uninit(struct net_device *ndev)
++{
++	struct mctp_cerberus_mmbi_dev *cdev = netdev_priv(ndev);
++
++	cancel_work_sync(&cdev->tx_work);
++}
++
++static const struct net_device_ops mctp_cerberus_mmbi_netdev_ops = {
++	.ndo_start_xmit = mctp_cerberus_mmbi_start_xmit,
++	.ndo_uninit = mctp_cerberus_mmbi_uninit,
++};
++
++static void mctp_mbox_cerberus_mmbi_setup(struct net_device *ndev)
++{
++	ndev->type = ARPHRD_MCTP;
++
++	/* mtu/max_mtu are finalized once the shmem window size is known, see
++	 * mctp_mbox_cerberus_mmbi_dev_init().
++	 */
++	ndev->min_mtu = MCTP_MMBI_MINMTU;
++	ndev->tx_queue_len = MCTP_MMBI_TX_QUEUE_LEN;
++
++	/* Point-to-point mailbox channel: no link-layer addressing needed */
++	ndev->hard_header_len = 0;
++	ndev->addr_len = 0;
++
++	ndev->netdev_ops = &mctp_cerberus_mmbi_netdev_ops;
++}
++
++/*
++ * Callback handler for data received from Cerberus.
++ *
++ * @cl: mailbox client
++ * @msg: unused; the NPCM mailbox is doorbell-only and delivers a NULL payload
++ */
++static void mctp_mbox_cerberus_mmbi_rx(struct mbox_client *cl, void *msg)
++{
++	struct mctp_cerberus_mmbi_dev *cdev = dev_get_drvdata(cl->dev);
++	struct net_device *ndev = cdev->ndev;
++	struct device *dev = &cdev->pdev->dev;
++	struct sk_buff *skb;
++	struct mctp_skb_cb *cb;
++	struct mctp_mmbi_hdr hdr;
++	u32 len;
++	int status;
++
++	/*
++	 * The NPCM mailbox is a pure doorbell: the controller always delivers
++	 * a NULL payload (msg == 0), so there is no command value to validate
++	 * here. The frame type/length is carried in the MMBI shmem header
++	 * below, which is the actual integrity check.
++	 */
++	memcpy_fromio(&hdr, cdev->rd_win.off, sizeof(hdr));
++
++	dev_info(dev, "rx: callback fired, rd_win hdr=0x%08x (type=0x%02x len=%u)\n",
++		le32_to_cpu(hdr.data), mctp_mmbi_hdr_type(&hdr),
++		mctp_mmbi_hdr_len(&hdr));
++
++	if (mctp_mmbi_hdr_type(&hdr) != MCTP_MMBI_PROTO_MCTP) {
++		ndev->stats.rx_dropped++;
++		dev_err(dev, "Invalid protocol type in resp pkt %x, should be %x\n",
++			mctp_mmbi_hdr_type(&hdr), MCTP_MMBI_PROTO_MCTP);
++		return;
++	}
++
++	len = mctp_mmbi_hdr_len(&hdr);
++
++	if (sizeof(hdr) + len > cdev->scratch_size) {
++		ndev->stats.rx_over_errors++;
++		dev_err(dev, "Invalid packet len %u, should be < %zu\n",
++			len, cdev->scratch_size - sizeof(hdr));
++		return;
++	}
++
++	memcpy_fromio(cdev->rx_scratch, cdev->rd_win.off + sizeof(hdr), len);
++
++	/*
++	 * Ack to the peer: clear the read-window header now that the frame has
++	 * been consumed, so the peer's next TX sees the slot as free. Without
++	 * this the peer keeps seeing a stale non-zero header, reports the slot
++	 * as still in use, and has to force-clear it - which can drop the
++	 * in-flight response.
++	 */
++	memset_io(cdev->rd_win.off, 0, sizeof(hdr));
++	dev_info(dev, "rx: consumed %u bytes, cleared rd_win header (acked peer)\n",
++		len);
++
++	/* Allocate the skb */
++	skb = netdev_alloc_skb(ndev, len);
++	if (!skb) {
++		ndev->stats.rx_dropped++;
++		return;
++	}
++
++	if (trace_mctp_mbox_rx_enabled())
++		trace_mctp_mbox_rx(dev, cdev->rx_scratch, len);
++
++	skb->protocol = htons(ETH_P_MCTP);
++	skb_put_data(skb, cdev->rx_scratch, len);
++	skb_reset_mac_header(skb);
++	skb_reset_network_header(skb);
++
++	cb = __mctp_cb(skb);
++	cb->halen = 0;
++
++	/* Put the frame into the input queue and signal the higher layer */
++	status = netif_rx(skb);
++	if (status == NET_RX_SUCCESS) {
++		ndev->stats.rx_packets++;
++		ndev->stats.rx_bytes += len;
++	} else {
++		ndev->stats.rx_dropped++;
++	}
++
++	dev_info(dev, "rx: delivered %u bytes to MCTP stack (netif_rx=%d)\n",
++		len, status);
++}
++
++static struct mctp_cerberus_mmbi_dev *
++mctp_mbox_cerberus_mmbi_dev_init(struct platform_device *pdev,
++				 struct net_device *ndev)
++{
++	struct mctp_cerberus_mmbi_dev *cdev = netdev_priv(ndev);
++	struct device *dev = &pdev->dev;
++	struct device_node *np = dev->of_node;
++	struct resource res;
++	struct device_node *shmem;
++	resource_size_t shmem_size;
++	u8 __iomem *off;
++	int ret;
++
++	/* Extract the shmem information from the device node */
++	shmem = of_parse_phandle(np, "shmem", 0);
++	ret = of_address_to_resource(shmem, 0, &res);
++	of_node_put(shmem);
++	if (ret) {
++		dev_err(dev, "Failed to get shared mem resource on %pOF\n", np);
++		return ERR_PTR(ret);
++	}
++
++	shmem_size = resource_size(&res);
++	off = devm_ioremap_resource(dev, &res);
++	if (IS_ERR(off)) {
++		dev_err(dev, "device mem io remap failed\n");
++		return ERR_CAST(off);
++	}
++
++	/* top half for write and bottom half for read */
++	cdev->wr_win.off = off;
++	cdev->wr_win.size = shmem_size >> 1;
++	cdev->rd_win.off = off + cdev->wr_win.size;
++	cdev->rd_win.size = shmem_size - cdev->wr_win.size;
++
++	if (unlikely(cdev->rd_win.size != cdev->wr_win.size)) {
++		dev_err(dev,
++			"Read shmem size is not same as Write shmem size\n");
++		return ERR_PTR(-EINVAL);
++	}
++
++	if (unlikely(cdev->wr_win.size < sizeof(struct mctp_mmbi_hdr) + MCTP_MMBI_MINMTU)) {
++		dev_err(dev, "shmem window size %zu too small for min mtu\n",
++			cdev->wr_win.size);
++		return ERR_PTR(-EINVAL);
++	}
++
++	cdev->scratch_size = min_t(size_t, cdev->wr_win.size,
++				   sizeof(struct mctp_mmbi_hdr) + MCTP_MMBI_MAXMTU);
++
++	cdev->rx_scratch = devm_kzalloc(dev, cdev->scratch_size, GFP_KERNEL);
++	cdev->tx_scratch = devm_kzalloc(dev, cdev->scratch_size, GFP_KERNEL);
++	if (!cdev->rx_scratch || !cdev->tx_scratch)
++		return ERR_PTR(-ENOMEM);
++
++	ndev->mtu = ndev->max_mtu = cdev->scratch_size - sizeof(struct mctp_mmbi_hdr);
++
++	ret = of_property_read_u32_index(np, "mboxes", 3, &cdev->cmd);
++	if (ret) {
++		dev_err(dev, "Failed to read mmbi dispatch cmd from mboxes property\n");
++		return ERR_PTR(ret);
++	}
++
++	/* set up and request mailbox channel */
++	cdev->cl.dev = dev;
++	cdev->cl.rx_callback = mctp_mbox_cerberus_mmbi_rx; /* read non-blocking */
++	cdev->cl.tx_done = NULL;
++	cdev->cl.tx_block = true; /* write blocking */
++	cdev->cl.tx_tout = 500; /* msec */
++	cdev->chan = mbox_request_channel_byname(&cdev->cl, "cerberus");
++	if (IS_ERR(cdev->chan)) {
++		dev_err(dev, "mbox channel request failed\n");
++		return ERR_CAST(cdev->chan);
++	}
++
++	spin_lock_init(&cdev->lock);
++	INIT_WORK(&cdev->tx_work, mctp_mmbi_tx_work);
++
++	cdev->ndev = ndev;
++	cdev->pdev = pdev;
++	return cdev;
++}
++
++static int cerberus_mmbi_probe(struct platform_device *pdev)
++{
++	struct mctp_cerberus_mmbi_dev *cdev = NULL;
++	struct device *dev = &pdev->dev;
++	struct net_device *ndev;
++	int ret = 0;
++
++	/* Allocate the network device */
++	ndev = alloc_netdev(sizeof(struct mctp_cerberus_mmbi_dev), "mctpmmbi%d",
++			    NET_NAME_ENUM, mctp_mbox_cerberus_mmbi_setup);
++	if (!ndev) {
++		dev_err(dev, "alloc netdev failed\n");
++		return -ENOMEM;
++	}
++
++	/* Initialize the cerberus device structure */
++	cdev = mctp_mbox_cerberus_mmbi_dev_init(pdev, ndev);
++	if (IS_ERR(cdev)) {
++		ret = PTR_ERR(cdev);
++		goto free_ndev;
++	}
++
++	platform_set_drvdata(pdev, cdev);
++
++	ret = register_netdev(ndev);
++	if (ret)
++		goto free_ndev;
++
++	dev_info(dev,
++		 "Cerberus MCTP-over-MMBI network device over mailbox initialized\n");
++
++	return 0;
++
++free_ndev:
++	free_netdev(ndev);
++	return ret;
++}
++
++static int cerberus_mmbi_remove(struct platform_device *pdev)
++{
++	struct mctp_cerberus_mmbi_dev *cdev = platform_get_drvdata(pdev);
++	struct device *dev = &pdev->dev;
++	struct net_device *ndev = cdev->ndev;
++
++	unregister_netdev(ndev);
++	free_netdev(ndev);
++	dev_info(dev, "Cerberus MCTP-over-MMBI network device over mailbox removed\n");
++
++	return 0;
++}
++
++static const struct of_device_id cerberus_mmbi_ids[] = {
++	{
++		.compatible = "nuvoton,mctp-mmbi-mbox-controller",
++	},
++	{ /* sentinel */ }
++};
++MODULE_DEVICE_TABLE(of, cerberus_mmbi_ids);
++
++static struct platform_driver cerberus_mctp_mmbi_mbox_driver = {
++	.probe    =  cerberus_mmbi_probe,
++	.remove   =  cerberus_mmbi_remove,
++	.driver   = {
++		.name  = "cerberus-mmbi",
++		.of_match_table = cerberus_mmbi_ids,
++		.owner = THIS_MODULE,
++	},
++};
++
++module_platform_driver(cerberus_mctp_mmbi_mbox_driver);
++
++MODULE_LICENSE("GPL");
++MODULE_AUTHOR("ShengHsiuHuang <ShengHsiuHuang@ami.com>");
++MODULE_DESCRIPTION("Cerberus MCTP-over-MMBI device over mailbox");
+-- 
+2.47.1

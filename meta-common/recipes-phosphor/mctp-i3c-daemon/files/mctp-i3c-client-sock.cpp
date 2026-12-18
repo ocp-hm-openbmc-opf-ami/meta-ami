@@ -264,10 +264,18 @@ void asyncAcceptClient(std::unique_ptr<posix::stream_descriptor>& serverSock);
 
 /**
  * @brief Asynchronously read data from a client and process messages.
- * @param cli Reference to client struct.
+ * @param fd Socket descriptor of the client. The client is looked up by fd
+ *           on every use because the clients vector may reallocate or erase
+ *           entries while a read is pending, invalidating references.
  */
-void handleClientRead(client& cli)
+void handleClientRead(int fd)
 {
+    client* clientPtr = getClient(fd);
+    if (!clientPtr)
+    {
+        return;
+    }
+    client& cli = *clientPtr;
     if (!cli.active)
     {
         printf("Client %d inactive, not reading\n", cli.sock);
@@ -276,7 +284,13 @@ void handleClientRead(client& cli)
 
     cli.stream->async_read_some(
         buffer(cli.buf, cli.bufSize),
-        [&](boost::system::error_code ec, std::size_t len) {
+        [fd](boost::system::error_code ec, std::size_t len) {
+            client* clientPtr = getClient(fd);
+            if (!clientPtr)
+            {
+                return;
+            }
+            client& cli = *clientPtr;
             if (ec)
             {
                 printf("Client %d read error: %s\n", cli.sock,
@@ -317,7 +331,7 @@ void handleClientRead(client& cli)
 
         read_next:
             // Continue reading next message
-            handleClientRead(cli);
+            handleClientRead(fd);
         });
 }
 
@@ -365,7 +379,7 @@ void acceptHandler(const boost::system::error_code& ec,
     printf("Client %d connected\n", clientFd);
 
     clients.push_back(std::move(c));
-    handleClientRead(clients.back());
+    handleClientRead(clientFd);
 
     // Continue waiting for new connections
     asyncAcceptClient(serverSock);

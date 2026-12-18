@@ -85,9 +85,28 @@ if ! busctl list | grep -q "$SERVICE"; then
     exit 1
 fi
 
+# Marker files are kept in a root-only directory under /run (tmpfs, cleared on
+# boot) instead of world-writable /tmp, so unprivileged users cannot pre-create
+# markers to skip initialization, nor plant symlinks for root to follow.
+MCTP_STATE_DIR="/run/mctp-discovery"
+if [[ -L "$MCTP_STATE_DIR" ]]; then
+	log "Error: $MCTP_STATE_DIR is a symlink, refusing to use it"
+	exit 1
+fi
+if [[ ! -d "$MCTP_STATE_DIR" ]]; then
+	( umask 077 && mkdir -p "$MCTP_STATE_DIR" ) || { log "Error: cannot create $MCTP_STATE_DIR"; exit 1; }
+fi
+if [[ ! -O "$MCTP_STATE_DIR" ]]; then
+	log "Error: $MCTP_STATE_DIR is not owned by $(id -un), refusing to use it"
+	exit 1
+fi
+chmod 0700 "$MCTP_STATE_DIR" || exit 1
+RESET_MARKER="$MCTP_STATE_DIR/.mctp_reset_done"
+I3C_RESCAN_MARKER="$MCTP_STATE_DIR/.mctp_i3c_rescan_done"
+
 # Initialize I3C busowner devices from configuration array
-echo "DEBUG: Checking if /tmp/.mctp_reset_done exists"
-if [ ! -f /tmp/.mctp_reset_done ]; then
+echo "DEBUG: Checking if $RESET_MARKER exists"
+if [ ! -f "$RESET_MARKER" ]; then
 	echo "DEBUG: Reset marker not found, proceeding with setup"
 	log "No reset marker file found, starting initial setup..."
 	echo "DEBUG: MCTP_I3C variable value: $MCTP_I3C"
@@ -107,10 +126,10 @@ if [ ! -f /tmp/.mctp_reset_done ]; then
 	fi
 	
 else
-	echo "DEBUG: Reset marker file exists at /tmp/.mctp_reset_done"
+	echo "DEBUG: Reset marker file exists at $RESET_MARKER"
 fi
 
-touch /tmp/.mctp_reset_done
+touch "$RESET_MARKER"
 
 # Get the current host state
 HOST_STATE=$(busctl get-property "$(mapper get-service /xyz/openbmc_project/state/host0)" \
@@ -133,7 +152,7 @@ fi
 
 if [[ "$MCTP_I3C" = "true" ]]; then   
 	log "MCTP_I3C is enabled, checking rescan status..."
-	if [ ! -f /tmp/.mctp_i3c_rescan_done ]; then
+	if [ ! -f "$I3C_RESCAN_MARKER" ]; then
 		log "No marker file found, starting I3C rescan..."
 		rescan_ok=true
 		rescan_exhausted=false
@@ -162,7 +181,7 @@ if [[ "$MCTP_I3C" = "true" ]]; then
 		done
 
 		if $rescan_ok || $rescan_exhausted; then
-			touch /tmp/.mctp_i3c_rescan_done
+			touch "$I3C_RESCAN_MARKER"
 			if $rescan_ok; then
 				log "I3C rescan completed successfully"
 			else

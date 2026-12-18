@@ -41,6 +41,10 @@ fi
 
 DRY_RUN=false
 
+# Reserve 1MiB (2048 sectors) at the end of the device for the GPT secondary
+# header/partition-table. A DOS/MBR layout does not need this, but GPT does.
+GPT_RESERVED_SECTORS=2048
+
 IFS=' ' read -r -a PART_SIZES <<< "$PART_SIZES_MB"
 IFS=' ' read -r -a PART_NAMES_ARR <<< "$PART_NAMES"
 IFS=' ' read -r -a PART_FS <<< "$PART_FS_TYPES"
@@ -54,10 +58,25 @@ check_sd_card() {
 }
 
 check_for_partition_table() {
-  if ! fdisk -l "$DEVICE" &>/dev/null; then
-    echo "[INFO] No partition table found. Creating a new one..."
-    echo -e "o\nw" | fdisk "$DEVICE"
-    sleep 1
+  # Create a new partition table only on blank devices with no existing PTTYPE.
+  # If a non-GPT partition table already exists, refuse to proceed to avoid overwriting existing partition entries and potentially disrupting deployed data.
+  CURRENT_PTTYPE=$(blkid -o value -s PTTYPE "$DEVICE" 2>/dev/null)
+  if [ -z "$CURRENT_PTTYPE" ]; then
+    if [ "$DRY_RUN" = true ]; then
+      echo "[DRY-RUN] Would create a new GPT partition table on $DEVICE"
+    else
+      echo "[INFO] No partition table found. Creating a new GPT one..."
+      echo -e "g\nw" | fdisk "$DEVICE"
+      sleep 1
+    fi
+  elif [ "$CURRENT_PTTYPE" != "gpt" ]; then
+    echo "[FAIL] $DEVICE already has a '$CURRENT_PTTYPE' partition table with" \
+         "existing partitions. Refusing to overwrite it automatically, as" \
+         "that would discard its partition table (and risk any data on it)." \
+         "Migrate it deliberately (e.g. with sgdisk -g, which recreates" \
+         "equivalent GPT entries at the same offsets) before re-running this" \
+         "service."
+    exit 1
   fi
 }
 
@@ -81,8 +100,10 @@ get_existing_partitions() {
 }
 
 check_space_availability() {
-  if [ "$REQUIRED_SPACE_MB" -gt "$TOTAL_SIZE_MB" ]; then
-    echo "[FAIL] Not enough space on SD card. Required: ${REQUIRED_SPACE_MB}MB, Available: ${TOTAL_SIZE_MB}MB"
+  GPT_RESERVED_MB=$((GPT_RESERVED_SECTORS * 512 / 1024 / 1024))
+  USABLE_SIZE_MB=$((TOTAL_SIZE_MB - GPT_RESERVED_MB))
+  if [ "$REQUIRED_SPACE_MB" -gt "$USABLE_SIZE_MB" ]; then
+    echo "[FAIL] Not enough space on SD card. Required: ${REQUIRED_SPACE_MB}MB, Available: ${USABLE_SIZE_MB}MB"
     exit 1
   fi
 }
@@ -156,7 +177,10 @@ create_partitions() {
         echo "[DRY-RUN] Would create partition $PART_PATH from $USED_SECTORS to $END_SECTOR..."
       else
         echo "[CREATE] Creating partition $PART_PATH..."
-        echo -e "n\np\n$PART_NUM\n$USED_SECTORS\n$END_SECTOR\nw" | fdisk "$DEVICE"
+        # GPT only prompts for "n", the partition number, and the start/end
+        # sectors - there is no primary/extended type prompt (and therefore
+        # no 4-partition ceiling) like there is on a DOS/MBR disklabel.
+        echo -e "n\n$PART_NUM\n$USED_SECTORS\n$END_SECTOR\nw" | fdisk "$DEVICE"
       fi
     fi
     USED_SECTORS=$((END_SECTOR + 1))

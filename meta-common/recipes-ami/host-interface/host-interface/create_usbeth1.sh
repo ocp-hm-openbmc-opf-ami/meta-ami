@@ -3,13 +3,90 @@
 set -euo pipefail
 #set -x # Debug mode
 
+# ============================================================================
+# Configuration
+# ============================================================================
+
+# usbg-mgmt backend
+usbg_port="portb"
+usbg_svc="com.ami.usb.gadget.${usbg_port}"
+usbg_base_path="/com/ami/usb/gadget"
+usbg_base_if="com.ami.usb.gadget.Base"
+usbg_gadget_if="com.ami.usb.gadget.Gadget"
+usbg_profile="eth1"
+
+# ConfigFS backend
 eth_conf_directory="/sys/kernel/config/usb_gadget/eth1"
 prefix=""
 port_count=""
 port_start=""
 
+# ============================================================================
+# usbg-mgmt backend (preferred)
+# ============================================================================
+
+usbg_mgmt_installed() {
+    command -v busctl >/dev/null 2>&1 &&
+        { systemctl is-enabled --quiet "usbg-mgmt@${usbg_port}.service" 2>/dev/null ||
+            systemctl is-active --quiet "usbg-mgmt@${usbg_port}.service" 2>/dev/null; }
+}
+
+# usbg-mgmt@portb is Type=simple, so a "started" unit does not mean it owns
+# its bus name yet - poll until a real D-Bus call succeeds.
+usbg_wait_for_service() {
+    local n=0
+    while [[ $n -lt 50 ]]; do
+        if busctl call "$usbg_svc" "$usbg_base_path" "$usbg_base_if" \
+            FindGadgetByProfile s "$usbg_profile" >/dev/null 2>&1; then
+            return 0
+        fi
+        n=$((n + 1))
+        sleep 0.1
+    done
+    return 1
+}
+
+usbg_find_path() {
+    busctl call "$usbg_svc" "$usbg_base_path" "$usbg_base_if" \
+        FindGadgetByProfile s "$usbg_profile" 2>/dev/null | cut -d'"' -f2 || true
+}
+
+usbg_connect() {
+    if ! usbg_wait_for_service; then
+        echo >&2 "ERROR: ${usbg_svc} did not appear on the bus."
+        exit 1
+    fi
+
+    local path
+    path=$(usbg_find_path)
+    if [[ -z $path ]]; then
+        busctl call "$usbg_svc" "$usbg_base_path" "$usbg_base_if" \
+            CreateGadget ssa{sv} "$usbg_profile" "" 1 callerTag s "create_usbeth1.sh" >/dev/null
+        path=$(usbg_find_path)
+    fi
+    if [[ -z $path ]]; then
+        echo >&2 "create_usbeth1.sh: no ${usbg_profile} gadget after create via usbg-mgmt"
+        exit 1
+    fi
+    busctl call "$usbg_svc" "$path" "$usbg_gadget_if" Activate
+}
+
+usbg_disconnect() {
+    local path
+    path=$(usbg_find_path)
+    if [[ -n $path ]]; then
+        busctl call "$usbg_svc" "$path" "$usbg_gadget_if" Deactivate
+    fi
+}
+
+# ============================================================================
+# ConfigFS backend - manual ConfigFS gadget, used only when usbg-mgmt is absent
+# ============================================================================
+
+## Platform detection
+
 detect_platform() {
-    # AST27xx Node 1
+    # AST27xx node 1
     if [ -e "/sys/bus/platform/devices/12021000.usb-vhub" ] || [ -e "/sys/bus/platform/devices/12062000.usb-vhub" ]; then
 
         if [ -e "/sys/bus/platform/devices/12021000.usb-vhub" ]; then
@@ -29,6 +106,8 @@ detect_platform() {
     return 1
 }
 
+## MAC address helpers
+
 generate_random_mac() {
     # Read 6 bytes from /dev/urandom
     mac=$(dd if=/dev/urandom bs=1 count=6 2>/dev/null | hexdump -v -e '/1 "%02x"')
@@ -44,16 +123,16 @@ generate_random_mac() {
 mac_decrement() {
     local addr="$1"
     IFS=":" read -r -a bytes <<< "$addr"
-    
+
     bytes[5]=$(printf "%02x" $(( (0x${bytes[5]} - 1) & 0xff )))
-    
+
     echo "${bytes[*]}" | tr ' ' ':'
 }
 
 is_valid_mac() {
     local addr="$1"
     first_byte=$(( 0x${addr:0:2} ))
-    
+
     if [ $((first_byte & 1)) -eq 0 ] && [ $((first_byte & 2)) -ne 0 ]; then
         return 0
     else
@@ -65,7 +144,7 @@ generate_and_validate_mac() {
     while :; do
         dev_mac=$(generate_random_mac)
         host_mac=$(mac_decrement "$dev_mac")
-        
+
         if is_valid_mac "$host_mac"; then
             echo "Device MAC: $dev_mac"
             echo "Host MAC: $host_mac"
@@ -74,8 +153,9 @@ generate_and_validate_mac() {
     done
 }
 
-create_eth() {
+## Gadget lifecycle
 
+create_eth() {
     # generate host_mac and dev_mac
     generate_and_validate_mac
 
@@ -123,7 +203,7 @@ create_eth() {
     echo 0 > configs/c.1/MaxPower
     echo 0xC0 > configs/c.1/bmAttributes
     mkdir configs/c.1/strings/0x409
-    
+
     # Link ECM and RNDIS functions to their respective configurations
     ln -s functions/ecm.ami configs/c.2/
     ln -s functions/rndis.ami configs/c.1/
@@ -140,17 +220,17 @@ connect_eth() {
     while (( port_index < port_start + port_count )); do
         local device="/sys/class/udc/${prefix}${port_index}/device"
         local gadget=""
-        
+
         gadget=$(echo "$device"/gadget* 2>/dev/null | awk -F'/' '{print $NF}' || true)
         if [[ -n "$gadget" ]]; then
             local suspended_file="$device/$gadget/suspended"
-            
+
             if [[ ! -e "$suspended_file" && -f UDC && -z "$(cat UDC)" ]]; then
                 echo "${prefix}${port_index}" > UDC
                 return 0
             fi
         fi
-        
+
         port_index=$((port_index + 1))
     done
 
@@ -163,21 +243,46 @@ disconnect_eth() {
     fi
 }
 
-if [ ! -e "${eth_conf_directory}" ]; then
-    create_eth
-else
-    cd "${eth_conf_directory}" || { echo >&2 "WARNING: Failed to cd into ${eth_conf_directory}, skipping."; exit 0; }
-fi
+# ============================================================================
+# main
+# ============================================================================
 
-if [ "$1" = "connect" ]; then
-    if ! detect_platform; then
-        echo >&2 "WARNING: Unsupported platform, skipping connect."
+usage() {
+    echo >&2 "Usage: $(basename "$0") <connect|disconnect>"
+    exit 1
+}
+
+main() {
+    [[ $# -eq 1 ]] || usage
+    local action="$1"
+    case "$action" in
+        connect | disconnect) ;;
+        *) usage ;;
+    esac
+
+    if usbg_mgmt_installed; then
+        "usbg_${action}"
         exit 0
     fi
-    connect_eth
-elif [ "$1" = "disconnect" ]; then
-    disconnect_eth
-else
-    echo >&2 "Invalid option: $1. Use 'connect' or 'disconnect'."
-    exit 1
-fi
+
+    if [ ! -e "${eth_conf_directory}" ]; then
+        create_eth
+    else
+        cd "${eth_conf_directory}" || { echo >&2 "WARNING: Failed to cd into ${eth_conf_directory}, skipping."; exit 0; }
+    fi
+
+    case "$action" in
+        connect)
+            if ! detect_platform; then
+                echo >&2 "WARNING: Unsupported platform, skipping connect."
+                exit 0
+            fi
+            connect_eth
+            ;;
+        disconnect)
+            disconnect_eth
+            ;;
+    esac
+}
+
+main "$@"

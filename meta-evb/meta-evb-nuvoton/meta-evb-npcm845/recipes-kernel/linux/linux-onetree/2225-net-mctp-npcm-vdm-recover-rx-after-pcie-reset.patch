@@ -1,0 +1,86 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Arbel BMC <bmc@ami.com>
+Date: Tue, 9 Sep 2026 00:00:00 +0000
+Subject: [PATCH] net: mctp: npcm-vdm: recover rx after host PCIe reset
+
+In MCTP mode there is no /dev/vdm user space to detect a PCIe bus reset
+and issue PCIE_VDM_REINIT. When the host boots after the BMC, the
+host-side PCIe reset leaves the NPCM VDMA rx engine disabled, so the
+MCTP net device stops receiving until the BMC is rebooted.
+
+Add a small delayed work that polls the reset state while the MCTP net
+device is registered and re-arms the VDMA rx engine once the link
+recovers, mirroring the PCIE_VDM_REINIT sequence.
+
+Upstream-Status: Inappropriate [oe-specific]
+
+Signed-off-by: Arbel BMC <bmc@ami.com>
+---
+diff --git a/drivers/misc/npcm-vdm/vdm_module.c b/drivers/misc/npcm-vdm/vdm_module.c
+index a9dd53903abd..9ad6d61cd4f1 100644
+--- a/drivers/misc/npcm-vdm/vdm_module.c
++++ b/drivers/misc/npcm-vdm/vdm_module.c
+@@ -423,6 +423,41 @@ static void _vdm_close(void)
+ 	}
+ }
+ 
++#ifdef CONFIG_MCTP_TRANSPORT_PCIE_VDM
++#define MCTP_VDM_RECOVERY_TICK_mS 100
++static bool mctp_vdm_recovery_stop = true;
++static bool mctp_vdm_saw_reset;
++static void mctp_vdm_recovery_routine(struct work_struct *work);
++static DECLARE_DELAYED_WORK(mctp_vdm_recovery_work, mctp_vdm_recovery_routine);
++
++/* A host-side PCIe reset (e.g. host booting after the BMC) leaves the VDMA rx
++ * engine disabled. In MCTP mode there is no /dev/vdm user to issue PCIE_VDM_REINIT,
++ * so re-arm it here whenever the reset state is seen.
++ */
++static void mctp_vdm_recovery_routine(struct work_struct *work)
++{
++	if (vdm_is_in_reset()) {
++		/* HW clears the VDM enable bit on a PCIe reset and leaves it
++		 * cleared; re-arm here and retry each poll until it sticks.
++		 */
++		if (!mctp_vdm_saw_reset) {
++			mctp_vdm_saw_reset = true;
++			pr_info("mctp-vdm: PCIe reset detected, re-arming rx\n");
++		}
++		_vdm_close();
++		vdm_reset();
++		_vdm_open();
++		mctp_vdm_rx_flush();
++	} else {
++		mctp_vdm_saw_reset = false;
++	}
++
++	if (!mctp_vdm_recovery_stop)
++		schedule_delayed_work(&mctp_vdm_recovery_work,
++				      msecs_to_jiffies(MCTP_VDM_RECOVERY_TICK_mS));
++}
++#endif
++
+ static ssize_t vdm_read(struct file *filp, char *buf, size_t count, loff_t *f_pos)
+ { 
+ 	long ret=0;
+@@ -1419,6 +1448,9 @@ static int vdm_init(void)
+ 		mctp_vdm_ndev = NULL;
+ 		goto mctp_add_dev_failed;
+ 	}
++	mctp_vdm_recovery_stop = false;
++	schedule_delayed_work(&mctp_vdm_recovery_work,
++			      msecs_to_jiffies(MCTP_VDM_RECOVERY_TICK_mS));
+ #endif
+ 
+ 	pr_info("NPCM VDM driver probed\n");
+@@ -1464,6 +1496,11 @@ static void vdm_exit(void)
+ 	stop_reset_poll = 1;
+ 	cancel_delayed_work(&reset_poll_work);
+ 
++#ifdef CONFIG_MCTP_TRANSPORT_PCIE_VDM
++	mctp_vdm_recovery_stop = true;
++	cancel_delayed_work_sync(&mctp_vdm_recovery_work);
++#endif
++
+ #ifdef _USE_VDMA_POLLING
+ 	stop_task = 1;		/* keep intrp_routine from queueing itself */
+ 	cancel_delayed_work(&Task);	/* no "new ones" */

@@ -1,0 +1,172 @@
+From dd5abeb5961ba365579705497eebae30e45781a0 Mon Sep 17 00:00:00 2001
+From: Lyon Huang <chyhuang0417@gmail.com>
+Date: Mon, 2 Nov 2026 15:38:48 +0530
+Subject: [PATCH] i2c: npcm7xx: bound the bus busy wait and drop a stale one
+
+On the NPCM845 based Intel DC-SCM module the SMB7 controller keeps the
+BB (bus busy) indication set after a transfer of its own, while the bus
+itself is idle with both lines released:
+
+  # devmem 0xF0087004 8 0x02      # clear BB by hand
+  # devmem 0xF0087004 8
+  0x10                            # BB is gone
+  # i2cget -y -f 6 0x48 0x00 w    # one successful transfer
+  0x301b
+  # devmem 0xF0087004 8
+  0x12                            # BB is back
+  # devmem 0xF008700e 8
+  0xE1                            # SCL_LVL = SDA_LVL = 1, bus is idle
+
+Nothing drops the indication again, so the next transfer waits in the
+bus busy loop of npcm_i2c_master_xfer() for the whole wait period, then
+resets the module, recovers the bus and returns -EAGAIN.  The I2C core
+retries, and the retry succeeds because the reset cleared BB, so every
+transfer on the bus costs one extra wait period:
+
+  after a manual BB clear         0.006 s
+  with BB left set                0.670 s
+
+Bound that wait and drop the indication when it is stale.
+
+The wait was derived from adap->timeout, which is two seconds so that a
+transfer already in progress can be stretched by a slow slave, and is
+far longer than any bus ownership handover needs.  Give the bus busy
+wait its own limit instead, so that the two can be tuned apart.
+
+Detecting a stale indication needs some care on a bus with several
+masters, since it looks the same as one that is genuinely busy.  Use
+the bus free condition of the I2C specification, both lines released,
+but sample it every 10 us for 1 ms rather than once.  A transfer pulls
+SCL low once per bit, so at any supported bus speed it cannot stay
+unnoticed for that long, while a stale indication leaves the lines high
+throughout.
+
+Transfers that end in a NAK are not affected.  Their error path waits
+for the module to release the bus before completing the transfer, which
+is why only the other ones leave the indication behind.  Clearing it
+there instead does not work: the successful path signals completion
+right after writing the STOP bit rather than after the STOP condition
+has been driven, so the transfer returns while the module still owns
+the bus.
+
+Check for stale BB on every poll, not just the first.  The previous
+transfer can return before STOP completes, so the first sample can
+correctly see a busy bus which becomes idle shortly afterwards.
+
+Ported to linux-onetree 6.6 from the Intel DC-SCM NPCM845 layer
+(linux-nuvoton 6.12,
+0030-i2c-npcm7xx-clear-stale-bus-busy-after-a-transfer).
+Unlike 6.12, the 6.6 bus busy loop polls the BB bit without sleeping, so
+on SMB7 (MAX31790 fan controllers) every transfer burned CPU for the whole
+wait period (~24 ms with the HZ/16 workaround from
+0018-Fix-fan-max31790-response-time-delay, ~667 ms without it) in the
+context of the process reading hwmon sysfs, i.e. fansensor. Add the
+usleep_range() that 6.12 has between polls of a genuinely busy bus.
+
+Keep adap->timeout at 2 * HZ: it also limits I2C core retries,
+not just the driver's transfer wait.  At HZ=250, the old HZ/16 workaround
+allows only 60 ms, so a 100 ms busy wait followed by -EAGAIN exhausts
+the retry budget immediately and MAX31790 initialization fails before
+hwmon registration.
+
+Signed-off-by: Lyon Huang <chyhuang0417@gmail.com>
+Upstream-Status: Pending
+---
+ drivers/i2c/busses/i2c-npcm7xx.c | 63 +++++++++++++++++++++++++++++++-
+ 1 file changed, 61 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/i2c/busses/i2c-npcm7xx.c b/drivers/i2c/busses/i2c-npcm7xx.c
+index 3a9dd72..5fb87fe 100644
+--- a/drivers/i2c/busses/i2c-npcm7xx.c
++++ b/drivers/i2c/busses/i2c-npcm7xx.c
+@@ -197,6 +197,21 @@ static const int npcm_i2caddr[I2C_NUM_OWN_ADDR] = {
+ #define I2CCTL3_SDA_LVL			BIT(6)
+ #define I2CCTL3_SCL_LVL			BIT(7)
+ 
++/*
++ * Time the module waits for the bus to be released by whoever owns it before
++ * it gives up and lets the I2C core retry the transfer.  Kept separate from
++ * adap->timeout, which also bounds a transfer that is already in progress and
++ * has to stay long enough for slaves that stretch the clock.
++ */
++#define NPCM_I2C_BUS_BUSY_TIMEOUT_MS	100
++
++/*
++ * A transfer holds SCL low once per bit, so sampling both lines this often for
++ * this long cannot miss one that is in progress, at any supported bus speed.
++ */
++#define NPCM_I2C_BUS_FREE_SAMPLES	100
++#define NPCM_I2C_BUS_FREE_SAMPLE_US	10
++
+ /* NPCM_I2CCST2 reg fields */
+ #define NPCM_I2CCST2_MATCHA1F		BIT(0)
+ #define NPCM_I2CCST2_MATCHA2F		BIT(1)
+@@ -507,6 +522,24 @@ static int npcm_i2c_get_SDA(struct i2c_adapter *_adap)
+ 	return !!(I2CCTL3_SDA_LVL & ioread8(bus->reg + NPCM_I2CCTL3));
+ }
+ 
++/*
++ * Both lines released is the bus free condition of the I2C specification.
++ * Sample them densely, so that a transfer driven by another master, which
++ * also leaves the lines high in between, is not taken for an idle bus.
++ */
++static bool npcm_i2c_bus_is_free(struct i2c_adapter *_adap)
++{
++	int i;
++
++	for (i = 0; i < NPCM_I2C_BUS_FREE_SAMPLES; i++) {
++		if (!npcm_i2c_get_SDA(_adap) || !npcm_i2c_get_SCL(_adap))
++			return false;
++		udelay(NPCM_I2C_BUS_FREE_SAMPLE_US);
++	}
++
++	return true;
++}
++
+ static inline u16 npcm_i2c_get_index(struct npcm_i2c *bus)
+ {
+ 	if (bus->operation == I2C_READ_OPER)
+@@ -2237,7 +2270,8 @@ static int npcm_i2c_master_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs,
+ 		return -EINVAL;
+ 	}
+ 
+-	time_left = jiffies + bus->adap.timeout / bus->adap.retries + 1;
++	time_left = jiffies +
++		    msecs_to_jiffies(NPCM_I2C_BUS_BUSY_TIMEOUT_MS) + 1;
+ 	do {
+ 		/*
+ 		 * we must clear slave address immediately when the bus is not
+@@ -2253,7 +2287,32 @@ static int npcm_i2c_master_xfer(struct i2c_adapter *adap, struct i2c_msg *msgs,
+ #endif
+ 		spin_unlock_irqrestore(&bus->lock, flags);
+ 
+-	} while (time_is_after_jiffies(time_left) && bus_busy);
++		if (!bus_busy)
++			break;
++
++		/*
++		 * The module can end a transfer of its own with a STOP
++		 * condition and still keep the bus busy indication set.
++		 * Nothing drops it again, so every later transfer waits here
++		 * for the whole timeout and is then failed with -EAGAIN for
++		 * the I2C core to retry, which is expensive and hides that
++		 * the bus was available the entire time.
++		 *
++		 * An idle bus means the indication is stale, so drop it and
++		 * take the bus.  The timeout below ends up doing the same
++		 * thing anyway, only much later and with a module reset and a
++		 * bus recovery on top of it.
++		 */
++		if (npcm_i2c_bus_is_free(adap)) {
++			iowrite8(NPCM_I2CCST_BB,
++				 bus->reg + NPCM_I2CCST);
++			continue;
++		}
++
++		/* Sleep instead of spinning while the bus is genuinely busy */
++		usleep_range(100, 200);
++
++	} while (time_is_after_jiffies(time_left));
+ 
+ 	/*
+ 	 * Store the address early in a global position to ensure it is

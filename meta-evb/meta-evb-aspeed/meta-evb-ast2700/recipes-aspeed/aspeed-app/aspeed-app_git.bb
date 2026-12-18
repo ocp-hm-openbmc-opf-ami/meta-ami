@@ -7,8 +7,8 @@ SRC_URI = "gitsm://github.com/AspeedTech-BMC/aspeed_app.git;protocol=https;branc
 
 PV = "1.0+git"
 
-# Tag for v00.01.22
-SRCREV = "4cb20ccffccb818e2458d069148329189368aaa0"
+# Tag for v00.01.25+
+SRCREV = "9ed338c9748eddfc774acd32ab0586e941c2b2fe"
 BRANCH = "master"
 
 S = "${WORKDIR}/git"

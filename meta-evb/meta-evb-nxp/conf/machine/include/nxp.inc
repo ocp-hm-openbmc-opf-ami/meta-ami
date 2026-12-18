@@ -2,7 +2,7 @@
 
 require conf/machine/include/arm/armv8-2a/tune-cortexa55.inc
 
-PREFERRED_PROVIDER_virtual/kernel ??= "linux-nxp"
+PREFERRED_PROVIDER_virtual/kernel ??= "linux-onetree"
 PREFERRED_PROVIDER_virtual/xserver ?= "xserver-xorg"
 
 PREFERRED_PROVIDER_virtual/libomxil ?= "userland"
@@ -10,7 +10,7 @@ VIRTUAL-RUNTIME_libomxil = "userland"
 
 #PREFERRED_VERSION_linux-imx ??= "6.12.%"
 
-IMAGE_FSTYPES ?= "tar.bz2 ext3 cpio.gz wic.bz2 wic.bmap"
+#IMAGE_FSTYPES ?= "tar.bz2 ext3 cpio.gz wic.bz2 wic.bmap"
 
 MACHINEOVERRIDES .= ":nxp"
 
@@ -37,7 +37,7 @@ BMC_LINUX_SRC_GITHUB = "git://github.com/nxp-imx/linux-imx.git;protocol=https"
 
 BMC_LINUX_SRC = "${BMC_LINUX_SRC_GITHUB}"
 BMC_LINUX_BRANCH = "lf-6.12.y"
-BMC_LINUX_SRCREV = "df24f9428e38740256a410b983003a478e72a7c0"
+BMC_LINUX_SRCREV = "${AUTOREV}"
 BMC_LINUX_DEFCONFIG ?= "imx_v8_defconfig"
 
 KERNEL_BOOTCMD ??= "bootm"
@@ -46,7 +46,7 @@ KERNEL_IMAGETYPE_DIRECT ??= "Image"
 KERNEL_IMAGETYPE ?= "${@bb.utils.contains('RPI_USE_U_BOOT', '1', \
         '${KERNEL_IMAGETYPE_UBOOT}', '${KERNEL_IMAGETYPE_DIRECT}', d)}"
 
-MACHINE_FEATURES += "apm usbhost keyboard vfat ext2 screen touchscreen alsa bluetooth wifi sdio ${@bb.utils.contains('DISABLE_VC4GRAPHICS', '1', '', 'vc4graphics', d)}"
+MACHINE_FEATURES += "apm usbhost ext2"
 
 MACHINE_FEATURES_BACKFILL_CONSIDERED = "rtc"
 

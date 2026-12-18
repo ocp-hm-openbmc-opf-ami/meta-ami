@@ -28,6 +28,12 @@ setup() {
         return
     fi
 
+    if [ -f "$CONSOLE_CONF" ] && grep -q "^baud" "$CONSOLE_CONF" \
+        && ! grep -q "will get overwritten" "$CONSOLE_CONF"; then
+            echo "Existing SOL configuration found, preserving user settings"
+            return
+    fi
+
     hostserialcfg=$(fw_printenv hostserialcfg 2> /dev/null)
     hostserialcfg=${hostserialcfg##*=}
 

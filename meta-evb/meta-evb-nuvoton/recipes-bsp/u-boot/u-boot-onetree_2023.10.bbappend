@@ -20,6 +20,7 @@ SRC_URI:append = " \
 	file://disable_wdt_autostart.cfg \
 	file://u-boot-env-update.cfg \
 	file://0001-revert-uimage_flash_addr-to-80400000.patch \
+	file://enable_secure_boot.cfg \
 	file://dts-arbel-npcm845/ \
 	"
 

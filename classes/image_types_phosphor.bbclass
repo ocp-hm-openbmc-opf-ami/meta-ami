@@ -6,6 +6,10 @@ FIT_IMAGE_INHERIT=""
 FIT_IMAGE_INHERIT:df-obmc-static-norootfs = "fit-image"
 inherit ${FIT_IMAGE_INHERIT}
 
+# Unconditional; a no-op (legacy .inc layout) unless FLASH_LAYOUT_FILE is set
+# in local.conf.
+inherit dynamic-flash-layout
+
 # Phosphor image types
 #
 # Phosphor OpenBMC supports a fixed partition mtd layout,
@@ -79,7 +83,13 @@ FLASH_UBI_RWFS_TXT_SIZE:flash-131072 ?= "32MiB"
 
 # eMMC sizes in KB unless otherwise noted.
 MMC_UBOOT_SIZE ?= "1024"
+MMC_UBOOT_IMAGE ?= "image-u-boot"
+TAR_UBOOT_IMAGE ?= "image-u-boot"
+TAR_KERNEL_IMAGE ?= "image-kernel"
+TAR_ROFS_IMAGE ?= "image-rofs"
+TAR_RWFS_IMAGE ?= "image-rwfs"
 MMC_BOOT_PARTITION_SIZE ?= "65536"
+MMC_RWFS_SIZE ?= "1024"
 
 SIGNING_PUBLIC_KEY ?= ""
 SIGNING_PUBLIC_KEY_TYPE = "${@os.path.splitext(os.path.basename('${SIGNING_PUBLIC_KEY}'))[0]}"
@@ -180,7 +190,7 @@ do_generate_rwfs_ubi[depends] += " \
 
 do_generate_rwfs_ext4() {
     clean_rwfs rwfs.${FLASH_EXT4_OVERLAY_BASETYPE}
-    mk_empty_image ${IMGDEPLOYDIR}/${IMAGE_LINK_NAME}.rwfs.ext4 1024
+    mk_empty_image ${IMGDEPLOYDIR}/${IMAGE_LINK_NAME}.rwfs.ext4 ${MMC_RWFS_SIZE}
     make_rwfs ${FLASH_EXT4_OVERLAY_BASETYPE} "${FLASH_EXT4_RWFS_CMD}" ${OVERLAY_MKFS_OPTS}
 }
 do_generate_rwfs_ext4[dirs] = " ${S}/ext4"
@@ -276,6 +286,93 @@ do_generate_image_uboot_file() {
         of=${image_dst}
 }
 
+
+# Legacy symlink-style names some flash-layout YAML `binary` values still use
+# (predate per-partition binaries); anything else is a literal deployed filename.
+def flash_static_binary_alias(d, binary):
+    aliases = {
+        'image-kernel': d.getVar('FLASH_KERNEL_IMAGE', True),
+        'image-rofs': '%s.%s' % (d.getVar('IMAGE_LINK_NAME', True), d.getVar('IMAGE_BASETYPE', True)),
+        'image-rwfs': '%s.%s' % (d.getVar('IMAGE_LINK_NAME', True), d.getVar('OVERLAY_BASETYPE', True)),
+    }
+    return aliases.get(binary, binary)
+
+def flash_static_resolve_binary(d, binary):
+    name = flash_static_binary_alias(d, binary)
+    for base in (d.getVar('DEPLOY_DIR_IMAGE', True), d.getVar('IMGDEPLOYDIR', True)):
+        path = os.path.join(base, name)
+        if os.path.exists(path):
+            return path
+    bb.fatal("dynamic-flash-layout: partition binary '%s' (%s) not found in DEPLOY_DIR_IMAGE or IMGDEPLOYDIR" %
+             (binary, name))
+
+# Pre-dynamic-flash-layout packer, used when FLASH_LAYOUT_FILE is unset and
+# the legacy conf/machine/include/*-layout.inc FLASH_*_OFFSET values apply:
+# fixed u-boot/kernel/rofs[/rwfs] order, each spanning up to the next offset.
+def flash_static_pack_legacy(d, append_image, with_rwfs):
+    deploy_dir = d.getVar('DEPLOY_DIR_IMAGE', True)
+    imgdeploy_dir = d.getVar('IMGDEPLOYDIR', True)
+    offset = lambda name: int(d.getVar('FLASH_%s_OFFSET' % name, True))
+
+    uboot_offset = offset('UBOOT')
+    if d.getVar('SPL_BINARY', True):
+        spl_size_kb = int(d.getVar('FLASH_UBOOT_SPL_SIZE', True))
+        append_image(os.path.join(deploy_dir, 'u-boot-spl.%s' % d.getVar('UBOOT_SUFFIX', True)),
+                     uboot_offset, spl_size_kb)
+        uboot_offset += spl_size_kb
+
+    append_image(os.path.join(deploy_dir, 'u-boot.%s' % d.getVar('UBOOT_SUFFIX', True)),
+                 uboot_offset, offset('UBOOT_ENV'))
+    append_image(os.path.join(deploy_dir, d.getVar('FLASH_KERNEL_IMAGE', True)),
+                 offset('KERNEL'), offset('ROFS'))
+
+    flash_size_kb = int(d.getVar('FLASH_SIZE', True))
+    rofs_end = offset('RWFS') if with_rwfs else flash_size_kb
+    append_image(os.path.join(imgdeploy_dir, '%s.%s' % (d.getVar('IMAGE_LINK_NAME', True),
+                                                        d.getVar('IMAGE_BASETYPE', True))),
+                 offset('ROFS'), rofs_end)
+    if with_rwfs:
+        append_image(os.path.join(imgdeploy_dir, '%s.%s' % (d.getVar('IMAGE_LINK_NAME', True),
+                                                            d.getVar('OVERLAY_BASETYPE', True))),
+                     offset('RWFS'), flash_size_kb)
+
+# Stitches every FLASH_PARTITION_LIST entry's declared binary into nor_image at
+# its YAML-derived offset/size; order and offsets come entirely from the YAML
+# via dynamic-flash-layout.bbclass, nothing here is partition-name-specific
+# except u-boot's optional leading SPL region (SPL isn't modeled in the schema).
+# Without a YAML (FLASH_LAYOUT_FILE unset) it falls back to the legacy packer;
+# with_rwfs only applies there (YAML layouts simply omit the rwfs partition).
+# append_image is a caller-supplied (imgpath, start_kb, finish_kb) callback so
+# do_generate_static can keep defining _append_image in its own scope, since
+# some layers' do_generate_static:append blocks call _append_image directly
+# and rely on it being visible there (bbappend text is concatenated into the
+# same compiled function body).
+def flash_static_pack_partitions(d, nor_image, append_image, with_rwfs=True):
+    partitions = (d.getVar('FLASH_PARTITION_LIST', True) or '').split()
+    if not partitions:
+        flash_static_pack_legacy(d, append_image, with_rwfs)
+        return
+
+    spl_binary = d.getVar('SPL_BINARY', True)
+    spl_size_kb = int(d.getVar('FLASH_UBOOT_SPL_SIZE', True))
+
+    for name in partitions:
+        varname = name.upper().replace('-', '_')
+        binary = d.getVar('FLASH_%s_BINARY' % varname, True)
+        if not binary:
+            continue
+
+        offset_kb = int(d.getVar('FLASH_%s_OFFSET' % varname, True))
+        size_kb = int(d.getVar('FLASH_%s_SIZE' % varname, True))
+
+        if name == 'u-boot' and spl_binary:
+            append_image(flash_static_resolve_binary(d, 'u-boot-spl.%s' % d.getVar('UBOOT_SUFFIX', True)),
+                          offset_kb, offset_kb + spl_size_kb)
+            offset_kb += spl_size_kb
+            size_kb -= spl_size_kb
+
+        append_image(flash_static_resolve_binary(d, binary), offset_kb, offset_kb + size_kb)
+
 python do_generate_static() {
     import subprocess
 
@@ -298,39 +395,7 @@ python do_generate_static() {
                                'if=%s' % imgpath,
                                'of=%s' % nor_image])
 
-    uboot_offset = int(d.getVar('FLASH_UBOOT_OFFSET', True))
-
-    spl_binary = d.getVar('SPL_BINARY', True)
-    if spl_binary:
-        _append_image(os.path.join(d.getVar('DEPLOY_DIR_IMAGE', True),
-                                   'u-boot-spl.%s' % d.getVar('UBOOT_SUFFIX',True)),
-                      int(d.getVar('FLASH_UBOOT_OFFSET', True)),
-                      int(d.getVar('FLASH_UBOOT_SPL_SIZE', True)))
-        uboot_offset += int(d.getVar('FLASH_UBOOT_SPL_SIZE', True))
-
-    _append_image(os.path.join(d.getVar('DEPLOY_DIR_IMAGE', True),
-                               'u-boot.%s' % d.getVar('UBOOT_SUFFIX',True)),
-                  uboot_offset,
-                  int(d.getVar('FLASH_UBOOT_ENV_OFFSET', True)))
-
-    _append_image(os.path.join(d.getVar('DEPLOY_DIR_IMAGE', True),
-                               d.getVar('FLASH_KERNEL_IMAGE', True)),
-                  int(d.getVar('FLASH_KERNEL_OFFSET', True)),
-                  int(d.getVar('FLASH_ROFS_OFFSET', True)))
-
-    _append_image(os.path.join(d.getVar('IMGDEPLOYDIR', True),
-                               '%s.%s' % (
-                                    d.getVar('IMAGE_LINK_NAME', True),
-                                    d.getVar('IMAGE_BASETYPE', True))),
-                  int(d.getVar('FLASH_ROFS_OFFSET', True)),
-                  int(d.getVar('FLASH_RWFS_OFFSET', True)))
-
-    _append_image(os.path.join(d.getVar('IMGDEPLOYDIR', True),
-                               '%s.%s' % (
-                                    d.getVar('IMAGE_LINK_NAME', True),
-                                    d.getVar('OVERLAY_BASETYPE', True))),
-                  int(d.getVar('FLASH_RWFS_OFFSET', True)),
-                  int(d.getVar('FLASH_SIZE', True)))
+    flash_static_pack_partitions(d, nor_image, _append_image)
 
     bb.build.exec_func("do_mk_static_symlinks", d)
 }
@@ -432,7 +497,7 @@ make_tar_of_images() {
 
     # Create the tar archive
     tar -h -cvf ${IMGDEPLOYDIR}/${IMAGE_NAME}.$type.tar \
-        image-u-boot image-kernel image-rofs image-rwfs $extra_files
+        ${TAR_UBOOT_IMAGE} ${TAR_KERNEL_IMAGE} ${TAR_ROFS_IMAGE} ${TAR_RWFS_IMAGE} $extra_files
 
     cd ${IMGDEPLOYDIR}
     ln -sf ${IMAGE_NAME}.$type.tar ${IMGDEPLOYDIR}/${IMAGE_LINK_NAME}.$type.tar
@@ -615,8 +680,8 @@ do_generate_ubi_tar[depends] += " \
 
 do_generate_ext4_tar() {
     # Generate the U-Boot image
-    mk_empty_image_zeros image-u-boot ${MMC_UBOOT_SIZE}
-    do_generate_image_uboot_file image-u-boot
+    mk_empty_image_zeros ${MMC_UBOOT_IMAGE} ${MMC_UBOOT_SIZE}
+    do_generate_image_uboot_file ${MMC_UBOOT_IMAGE}
 
     # Generate a compressed ext4 filesystem with the fitImage file in it to be
     # flashed to the boot partition of the eMMC
@@ -631,19 +696,19 @@ do_generate_ext4_tar() {
     # Generate the compressed ext4 rootfs
     zstd -f -k -T0 -c ${ZSTD_COMPRESSION_LEVEL} ${IMGDEPLOYDIR}/${IMAGE_LINK_NAME}.${FLASH_EXT4_BASETYPE} > ${IMAGE_LINK_NAME}.${FLASH_EXT4_BASETYPE}.zst
 
-    ln -sf boot-image.${FLASH_EXT4_BASETYPE}.zst image-kernel
-    ln -sf ${IMAGE_LINK_NAME}.${FLASH_EXT4_BASETYPE}.zst image-rofs
-    ln -sf ${IMGDEPLOYDIR}/${IMAGE_LINK_NAME}.rwfs.${FLASH_EXT4_OVERLAY_BASETYPE} image-rwfs
+    ln -sf boot-image.${FLASH_EXT4_BASETYPE}.zst ${TAR_KERNEL_IMAGE}
+    ln -sf ${IMAGE_LINK_NAME}.${FLASH_EXT4_BASETYPE}.zst ${TAR_ROFS_IMAGE}
+    ln -sf ${IMGDEPLOYDIR}/${IMAGE_LINK_NAME}.rwfs.${FLASH_EXT4_OVERLAY_BASETYPE} ${TAR_RWFS_IMAGE}
     ln -sf ${S}/MANIFEST MANIFEST
     ln -sf ${S}/publickey publickey
 
     hostfw_update_file="${DEPLOY_DIR_IMAGE}/hostfw/update/image-hostfw"
     if [ -e "${hostfw_update_file}" ]; then
         ln -sf "${hostfw_update_file}" image-hostfw
-        make_signatures image-u-boot image-kernel image-rofs image-rwfs MANIFEST publickey image-hostfw
+        make_signatures ${MMC_UBOOT_IMAGE} ${TAR_KERNEL_IMAGE} ${TAR_ROFS_IMAGE} ${TAR_RWFS_IMAGE} MANIFEST publickey image-hostfw
         make_tar_of_images ext4.mmc MANIFEST publickey ${signature_files} image-hostfw
     else
-        make_signatures image-u-boot image-kernel image-rofs image-rwfs MANIFEST publickey
+        make_signatures ${MMC_UBOOT_IMAGE} ${TAR_KERNEL_IMAGE} ${TAR_ROFS_IMAGE} ${TAR_RWFS_IMAGE} MANIFEST publickey
         make_tar_of_images ext4.mmc MANIFEST publickey ${signature_files}
     fi
 }
@@ -721,6 +786,17 @@ python() {
     types = d.getVar('IMAGE_FSTYPES', True).split()
 
     if any([x in types for x in ['mtd-static', 'mtd-static-alltar']]):
+        bb.build.addtask(
+                'do_validate_flash_binaries',
+                'do_generate_static',
+                'do_generate_flash_layout_dtsi do_generate_rwfs_static', d)
+        # setVarFlag (not append): this block can run more than once per
+        # parse (cache populate + basehash generation); append would
+        # accumulate a different value each time and cause a basehash
+        # mismatch between those two runs.
+        d.setVarFlag('do_validate_flash_binaries', 'depends',
+                      'virtual/kernel:do_deploy u-boot:do_deploy %s:do_image_%s' %
+                      (d.getVar('PN'), d.getVar('IMAGE_BASETYPE', True).replace('-', '_')))
         bb.build.addtask(
                 'do_generate_static',
                 'do_image_complete',
@@ -800,46 +876,29 @@ do_make_ubi:onetree-dual-image-common-conf[depends] += " \
     mtd-utils-native:do_populate_sysroot \
 "
 
-# Static NOR: Only up to rofs, no rwfs appended
+# Static NOR: partitions come entirely from FLASH_PARTITION_LIST (YAML); this
+# override differs from the base task only via whichever variant YAML is
+# selected for onetree-dual-image-common-conf (e.g. no 'rwfs' partition), or,
+# on the legacy .inc layout, by packing rofs up to FLASH_SIZE with no rwfs.
 python do_generate_static:onetree-dual-image-common-conf () {
-    import os, subprocess
+    import subprocess
 
     bb.build.exec_func("do_mk_static_nor_image", d)
-    nor_image = os.path.join(d.getVar('IMGDEPLOYDIR'),
-                             '%s.static.mtd' % d.getVar('IMAGE_NAME'))
+    nor_image = os.path.join(d.getVar('IMGDEPLOYDIR', True),
+                             '%s.static.mtd' % d.getVar('IMAGE_NAME', True))
 
     def _append_image(imgpath, start_kb, finish_kb):
         imgsize = os.path.getsize(imgpath)
         maxsize = (finish_kb - start_kb) * 1024
         if imgsize > maxsize:
             bb.fatal("Image '%s' is %d bytes too large!" % (imgpath, imgsize - maxsize))
+
         subprocess.check_call(['dd', 'bs=1k', 'conv=notrunc',
-                               'seek=%d' % start_kb, 'if=%s' % imgpath, 'of=%s' % nor_image])
+                               'seek=%d' % start_kb,
+                               'if=%s' % imgpath,
+                               'of=%s' % nor_image])
 
-    uboot_offset = int(d.getVar('FLASH_UBOOT_OFFSET'))
-    spl_binary = d.getVar('SPL_BINARY')
-    if spl_binary:
-        _append_image(os.path.join(d.getVar('DEPLOY_DIR_IMAGE'),
-                                   'u-boot-spl.%s' % d.getVar('UBOOT_SUFFIX')),
-                      int(d.getVar('FLASH_UBOOT_OFFSET')),
-                      int(d.getVar('FLASH_UBOOT_SPL_SIZE')))
-        uboot_offset += int(d.getVar('FLASH_UBOOT_SPL_SIZE'))
-
-    _append_image(os.path.join(d.getVar('DEPLOY_DIR_IMAGE'),
-                               'u-boot.%s' % d.getVar('UBOOT_SUFFIX')),
-                  uboot_offset,
-                  int(d.getVar('FLASH_UBOOT_ENV_OFFSET')))
-
-    _append_image(os.path.join(d.getVar('DEPLOY_DIR_IMAGE'),
-                               d.getVar('FLASH_KERNEL_IMAGE')),
-                  int(d.getVar('FLASH_KERNEL_OFFSET')),
-                  int(d.getVar('FLASH_ROFS_OFFSET')))
-
-    _append_image(os.path.join(d.getVar('IMGDEPLOYDIR'),
-                               '%s.%s' % (d.getVar('IMAGE_LINK_NAME'),
-                                          d.getVar('IMAGE_BASETYPE'))),
-                  int(d.getVar('FLASH_ROFS_OFFSET')),
-                  int(d.getVar('FLASH_SIZE')))
+    flash_static_pack_partitions(d, nor_image, _append_image, with_rwfs=False)
 
     bb.build.exec_func("do_mk_static_symlinks", d)
 }

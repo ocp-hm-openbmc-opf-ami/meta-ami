@@ -1,0 +1,640 @@
+From d93d8a8cd9c1ff77366126085d4f3e33cf8c62fb Mon Sep 17 00:00:00 2001
+From: gayathrid <gayathrid@ami.com>
+Date: Thu, 24 Sep 2026 15:18:51 +0530
+Subject: [PATCH] Fix For NM Sensor Threshold Missing in arbel
+Upstream-Status: Inappropriate [Vendor/board specific change]
+---
+ drivers/hwmon/peci-cpupower.c      | 38 ++++++++++++++++++++++---
+ drivers/hwmon/peci-cputemp.c       | 11 ++++++--
+ drivers/hwmon/peci-dimmpower.c     | 38 ++++++++++++++++++++++---
+ drivers/hwmon/peci-dimmtemp.c      | 28 +++++++++++++++++--
+ drivers/hwmon/peci-hwmon.h         | 18 ++++++++++++
+ drivers/hwmon/peci-platformpower.c | 45 ++++++++++++++++++++++++++----
+ 6 files changed, 159 insertions(+), 19 deletions(-)
+
+diff --git a/drivers/hwmon/peci-cpupower.c b/drivers/hwmon/peci-cpupower.c
+index 83304c803811..927fea61179d 100644
+--- a/drivers/hwmon/peci-cpupower.c
++++ b/drivers/hwmon/peci-cpupower.c
+@@ -6,7 +6,6 @@
+ #include <linux/mfd/intel-peci-client.h>
+ #include <linux/module.h>
+ #include <linux/of_device.h>
+-#include <linux/mod_devicetable.h>
+ #include <linux/platform_device.h>
+ #include "peci-hwmon.h"
+ #ifdef CONFIG_SMART_MODULE
+@@ -22,7 +21,7 @@ enum PECI_CPUPOWER_POWER_SENSOR_TYPES {
+ #define PECI_CPUPOWER_POWER_CHANNEL_COUNT	1 /* Supported channels number */
+ #define PECI_CPUPOWER_ENERGY_CHANNEL_COUNT	1 /* Supported channels number */
+ 
+-#define PECI_CPUPOWER_POWER_SENSOR_COUNT	4 /* Supported sensors number */
++#define PECI_CPUPOWER_POWER_SENSOR_COUNT	5 /* Supported sensors number */
+ #define PECI_CPUPOWER_ENERGY_SENSOR_COUNT	1 /* Supported sensors number */
+ 
+ struct peci_cpupower {
+@@ -483,9 +482,16 @@ peci_cpupower_power_cfg[PECI_CPUPOWER_POWER_CHANNEL_COUNT]
+ 			.read = peci_cpupower_get_average_power,
+ 			.write = NULL,
+ 		},
++		{
++                        .attribute = hwmon_power_average_max,
++                        .config = HWMON_P_AVERAGE_MAX,
++                        .update_interval = UPDATE_INTERVAL_100MS,
++                        .read = peci_cpupower_read_max_power,
++                        .write = NULL,
++                },
+ 		{
+ 			.attribute = hwmon_power_cap,
+-			.config = HWMON_P_CAP,
++                        .config = HWMON_P_CAP,
+ 			.update_interval = UPDATE_INTERVAL_100MS,
+ 			.read = peci_cpupower_get_power_limit,
+ 			.write = peci_cpupower_set_power_limit,
+@@ -569,8 +575,16 @@ peci_cpupower_read(struct device *dev, enum hwmon_sensor_types type,
+ 	if (!peci_cpupower_is_channel_valid(type, channel))
+ 		return -EOPNOTSUPP;
+ 
++	ret = wakeup_peci(priv->mgr);
++	if(ret)
++	{
++		dev_dbg(dev, "Error while reading CPU power due to PECI wake-up failure, ret: %d\n", ret);
++		return ret;
++	}
++
+ 	switch (type) {
+ 	case hwmon_power:
++		/* coverity[overrun-buffer-arg : FALSE]*/
+ 		ret = peci_sensor_get_ctx(attr, peci_cpupower_power_cfg[channel],
+ 					  &sensor_conf,
+ 					  priv->power_sensor_data_list[channel],
+@@ -578,6 +592,7 @@ peci_cpupower_read(struct device *dev, enum hwmon_sensor_types type,
+ 					  ARRAY_SIZE(peci_cpupower_power_cfg[channel]));
+ 		break;
+ 	case hwmon_energy:
++		/* coverity[overrun-buffer-arg : FALSE]*/
+ 		ret = peci_sensor_get_ctx(attr, peci_cpupower_energy_cfg[channel],
+ 					  &sensor_conf,
+ 					  priv->energy_sensor_data_list[channel],
+@@ -617,8 +632,16 @@ peci_cpupower_write(struct device *dev, enum hwmon_sensor_types type,
+ 	if (!peci_cpupower_is_channel_valid(type, channel))
+ 		return -EOPNOTSUPP;
+ 
++	ret = wakeup_peci(priv->mgr);
++	if(ret)
++	{
++		dev_dbg(dev, "Error while writing CPU power due to PECI wake-up failure, ret: %d\n", ret);
++		return ret;
++	}
++
+ 	switch (type) {
+ 	case hwmon_power:
++		/* coverity[overrun-buffer-arg : FALSE]*/
+ 		ret = peci_sensor_get_ctx(attr, peci_cpupower_power_cfg[channel],
+ 					  &sensor_conf,
+ 					  priv->power_sensor_data_list[channel],
+@@ -626,6 +649,7 @@ peci_cpupower_write(struct device *dev, enum hwmon_sensor_types type,
+ 					  ARRAY_SIZE(peci_cpupower_power_cfg[channel]));
+ 		break;
+ 	case hwmon_energy:
++		/* coverity[overrun-buffer-arg : FALSE]*/
+ 		ret = peci_sensor_get_ctx(attr, peci_cpupower_energy_cfg[channel],
+ 					  &sensor_conf,
+ 					  priv->energy_sensor_data_list[channel],
+@@ -671,11 +695,13 @@ peci_cpupower_is_visible(const void *data, enum hwmon_sensor_types type,
+ 
+ 	switch (type) {
+ 	case hwmon_power:
++		/* coverity[overrun-buffer-arg : FALSE]*/
+ 		ret = peci_sensor_get_ctx(attr, peci_cpupower_power_cfg[channel],
+ 					  &sensor_conf, NULL, NULL,
+ 					  ARRAY_SIZE(peci_cpupower_power_cfg[channel]));
+ 		break;
+ 	case hwmon_energy:
++		/* coverity[overrun-buffer-arg : FALSE]*/
+ 		ret = peci_sensor_get_ctx(attr, peci_cpupower_energy_cfg[channel],
+ 					  &sensor_conf, NULL, NULL,
+ 					  ARRAY_SIZE(peci_cpupower_energy_cfg[channel]));
+@@ -706,6 +732,7 @@ static int request_throttling(const struct device *dev)
+ 
+ 	dev_dbg(dev, "Request max throttling\n");
+ 	priv->block_set_power_limit = true;
++	/* coverity[overrun-buffer-arg : FALSE]*/
+ 	ret = peci_sensor_get_ctx(hwmon_power_cap, peci_cpupower_power_cfg[0],
+ 				  &sensor_conf,
+ 				  priv->power_sensor_data_list[0],
+@@ -729,6 +756,7 @@ static int remove_throttling(const struct device *dev)
+ 	int ret;
+ 
+ 	dev_dbg(dev, "Remove max throttling\n");
++	/* coverity[overrun-buffer-arg : FALSE]*/
+ 	ret = peci_sensor_get_ctx(hwmon_power_cap, peci_cpupower_power_cfg[0],
+ 				  &sensor_conf,
+ 				  priv->power_sensor_data_list[0],
+@@ -858,7 +886,7 @@ static int find_hwmon_dev(struct device *dev, void *data)
+ 	return 0;
+ }
+ 
+-static void peci_cpupower_remove(struct platform_device *pdev)
++static int peci_cpupower_remove(struct platform_device *pdev)
+ {
+ 	struct device *dev;
+ 	int ret;
+@@ -871,6 +899,7 @@ static void peci_cpupower_remove(struct platform_device *pdev)
+ 		put_device(dev);
+ 	}
+ 
++	return 0;
+ }
+ #endif /* CONFIG_SMART_MODULE */
+ 
+@@ -892,3 +921,4 @@ module_platform_driver(peci_cpupower_driver);
+ 
+ MODULE_AUTHOR("Zhikui Ren <zhikui.ren@intel.com>");
+ MODULE_DESCRIPTION("PECI cpupower driver");
++MODULE_LICENSE("GPL v2");
+diff --git a/drivers/hwmon/peci-cputemp.c b/drivers/hwmon/peci-cputemp.c
+index 812797a3c20b..bc2506b4b8c7 100644
+--- a/drivers/hwmon/peci-cputemp.c
++++ b/drivers/hwmon/peci-cputemp.c
+@@ -7,7 +7,6 @@
+ #include <linux/mfd/intel-peci-client.h>
+ #include <linux/module.h>
+ #include <linux/of_device.h>
+-#include <linux/mod_devicetable.h>
+ #include <linux/platform_device.h>
+ #include "peci-hwmon.h"
+ 
+@@ -73,7 +72,8 @@ static const u32 config_table[] = {
+ 	HWMON_T_LABEL | HWMON_T_INPUT,
+ 
+ 	/* Core temperature - for all core channels */
+-	HWMON_T_LABEL | HWMON_T_INPUT,
++	HWMON_T_LABEL | HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT |
++	HWMON_T_CRIT_HYST,
+ 
+ 	/* HBM temperature - for all high bandwidth memory channels */
+ 	HWMON_T_LABEL | HWMON_T_INPUT | HWMON_T_MAX | HWMON_T_CRIT |
+@@ -108,6 +108,7 @@ static int get_bios_reset_cfg(struct peci_cputemp *priv)
+ 	case INTEL_FAM6_GRANITERAPIDS:
+ 	case INTEL_FAM6_GRANITERAPIDSD:
+ 	case INTEL_FAM6_SIERRAFOREST:
++	case INTEL_FAM6_CLEARWATERFOREST:
+ 		re_msg.addr = priv->mgr->client->addr;
+ 		re_msg.msg_type = PECI_ENDPTCFG_TYPE_LOCAL_PCI;
+ 		re_msg.params.pci_cfg.seg = 0;
+@@ -331,6 +332,10 @@ static int cputemp_read(struct device *dev,
+ 	    !(priv->temp_config[channel] & BIT(attr)))
+ 		return -EOPNOTSUPP;
+ 
++	ret = wakeup_peci(priv->mgr);
++	if(ret)
++		return ret;
++
+ 	ret = get_temp_targets(priv);
+ 	if (ret)
+ 		return ret;
+@@ -427,6 +432,7 @@ static int check_resolved_cores(struct peci_cputemp *priv)
+ 	case INTEL_FAM6_GRANITERAPIDS:
+ 	case INTEL_FAM6_GRANITERAPIDSD:
+ 	case INTEL_FAM6_SIERRAFOREST:
++	case INTEL_FAM6_CLEARWATERFOREST:
+ 		dev_dbg(priv->dev,
+ 			"resolved cores scan is not supported on model 0x%x\n",
+ 			priv->gen_info->model);
+@@ -696,3 +702,4 @@ module_platform_driver(peci_cputemp_driver);
+ 
+ MODULE_AUTHOR("Jae Hyun Yoo <jae.hyun.yoo@linux.intel.com>");
+ MODULE_DESCRIPTION("PECI cputemp driver");
++MODULE_LICENSE("GPL v2");
+diff --git a/drivers/hwmon/peci-dimmpower.c b/drivers/hwmon/peci-dimmpower.c
+index 2817889416c5..b5238a3c98c0 100644
+--- a/drivers/hwmon/peci-dimmpower.c
++++ b/drivers/hwmon/peci-dimmpower.c
+@@ -6,7 +6,6 @@
+ #include <linux/mfd/intel-peci-client.h>
+ #include <linux/module.h>
+ #include <linux/of_device.h>
+-#include <linux/mod_devicetable.h>
+ #include <linux/platform_device.h>
+ #include "peci-hwmon.h"
+ #ifdef CONFIG_SMART_MODULE
+@@ -22,7 +21,7 @@ enum PECI_DIMMPOWER_SENSOR_TYPES {
+ #define PECI_DIMMPOWER_POWER_CHANNEL_COUNT	1 /* Supported channels number */
+ #define PECI_DIMMPOWER_ENERGY_CHANNEL_COUNT	1 /* Supported channels number */
+ 
+-#define PECI_DIMMPOWER_POWER_SENSOR_COUNT	4 /* Supported sensors/readings number */
++#define PECI_DIMMPOWER_POWER_SENSOR_COUNT	5 /* Supported sensors/readings number */
+ #define PECI_DIMMPOWER_ENERGY_SENSOR_COUNT	1 /* Supported sensors/readings number */
+ 
+ struct peci_dimmpower {
+@@ -385,9 +384,16 @@ peci_dimmpower_power_cfg[PECI_DIMMPOWER_POWER_CHANNEL_COUNT]
+ 			.read = peci_dimmpower_get_avg_power,
+ 			.write = NULL,
+ 		},
++		{
++                        .attribute = hwmon_power_average_max,
++                        .config = HWMON_P_AVERAGE_MAX,
++                        .update_interval = UPDATE_INTERVAL_100MS,
++                        .read = peci_dimmpower_read_max_power,
++                        .write = NULL,
++                },
+ 		{
+ 			.attribute = hwmon_power_cap,
+-			.config = HWMON_P_CAP,
++                        .config = HWMON_P_CAP,
+ 			.update_interval = UPDATE_INTERVAL_100MS,
+ 			.read = peci_dimmpower_get_power_limit,
+ 			.write = peci_dimmpower_set_power_limit,
+@@ -471,8 +477,16 @@ peci_dimmpower_read(struct device *dev, enum hwmon_sensor_types type,
+ 	if (!peci_dimmpower_is_channel_valid(type, channel))
+ 		return -EOPNOTSUPP;
+ 
++	ret = wakeup_peci(priv->mgr);
++	if(ret)
++	{
++		dev_dbg(dev, "Error while reading Dimmpower due to PECI wake-up failure, ret: %d\n", ret);
++		return ret;
++	}
++
+ 	switch (type) {
+ 	case hwmon_power:
++		/* coverity[overrun-buffer-arg : FALSE]*/
+ 		ret = peci_sensor_get_ctx(attr, peci_dimmpower_power_cfg[channel],
+ 					  &sensor_conf,
+ 					  priv->power_sensor_data_list[channel],
+@@ -480,6 +494,7 @@ peci_dimmpower_read(struct device *dev, enum hwmon_sensor_types type,
+ 					  ARRAY_SIZE(peci_dimmpower_power_cfg[channel]));
+ 		break;
+ 	case hwmon_energy:
++		/* coverity[overrun-buffer-arg : FALSE]*/
+ 		ret = peci_sensor_get_ctx(attr, peci_dimmpower_energy_cfg[channel],
+ 					  &sensor_conf,
+ 					  priv->energy_sensor_data_list[channel],
+@@ -519,8 +534,16 @@ peci_dimmpower_write(struct device *dev, enum hwmon_sensor_types type,
+ 	if (!peci_dimmpower_is_channel_valid(type, channel))
+ 		return -EOPNOTSUPP;
+ 
++	ret = wakeup_peci(priv->mgr);
++	if(ret)
++	{
++		dev_dbg(dev, "Error while writing Dimmpower due to PECI wake-up failure, ret: %d\n", ret);
++		return ret;
++	}
++
+ 	switch (type) {
+ 	case hwmon_power:
++		/* coverity[overrun-buffer-arg : FALSE]*/
+ 		ret = peci_sensor_get_ctx(attr, peci_dimmpower_power_cfg[channel],
+ 					  &sensor_conf,
+ 					  priv->power_sensor_data_list[channel],
+@@ -528,6 +551,7 @@ peci_dimmpower_write(struct device *dev, enum hwmon_sensor_types type,
+ 					  ARRAY_SIZE(peci_dimmpower_power_cfg[channel]));
+ 		break;
+ 	case hwmon_energy:
++		/* coverity[overrun-buffer-arg : FALSE]*/
+ 		ret = peci_sensor_get_ctx(attr, peci_dimmpower_energy_cfg[channel],
+ 					  &sensor_conf,
+ 					  priv->energy_sensor_data_list[channel],
+@@ -573,11 +597,13 @@ peci_dimmpower_is_visible(const void *data, enum hwmon_sensor_types type,
+ 
+ 	switch (type) {
+ 	case hwmon_power:
++		/* coverity[overrun-buffer-arg : FALSE]*/
+ 		ret = peci_sensor_get_ctx(attr, peci_dimmpower_power_cfg[channel],
+ 					  &sensor_conf, NULL, NULL,
+ 					  ARRAY_SIZE(peci_dimmpower_power_cfg[channel]));
+ 		break;
+ 	case hwmon_energy:
++		/* coverity[overrun-buffer-arg : FALSE]*/
+ 		ret = peci_sensor_get_ctx(attr, peci_dimmpower_energy_cfg[channel],
+ 					  &sensor_conf, NULL, NULL,
+ 					  ARRAY_SIZE(peci_dimmpower_energy_cfg[channel]));
+@@ -608,6 +634,7 @@ static int request_throttling(const struct device *dev)
+ 
+ 	dev_dbg(dev, "Request max throttling\n");
+ 	priv->block_set_power_limit = true;
++	/* coverity[overrun-buffer-arg : FALSE]*/
+ 	ret = peci_sensor_get_ctx(hwmon_power_cap, peci_dimmpower_power_cfg[0],
+ 				  &sensor_conf,
+ 				  priv->power_sensor_data_list[0],
+@@ -631,6 +658,7 @@ static int remove_throttling(const struct device *dev)
+ 	int ret;
+ 
+ 	dev_dbg(dev, "Remove max throttling\n");
++	/* coverity[overrun-buffer-arg : FALSE]*/
+ 	ret = peci_sensor_get_ctx(hwmon_power_cap, peci_dimmpower_power_cfg[0],
+ 				  &sensor_conf,
+ 				  priv->power_sensor_data_list[0],
+@@ -751,7 +779,7 @@ static int find_hwmon_dev(struct device *dev, void *data)
+ 	return 0;
+ }
+ 
+-static void peci_dimmpower_remove(struct platform_device *pdev)
++static int peci_dimmpower_remove(struct platform_device *pdev)
+ {
+ 	struct device *dev;
+ 	int ret;
+@@ -764,6 +792,7 @@ static void peci_dimmpower_remove(struct platform_device *pdev)
+ 		put_device(dev);
+ 	}
+ 
++	return 0;
+ }
+ #endif /* CONFIG_SMART_MODULE */
+ 
+@@ -785,3 +814,4 @@ module_platform_driver(peci_dimmpower_driver);
+ 
+ MODULE_AUTHOR("Zbigniew Lukwinski <zbigniew.lukwinski@linux.intel.com>");
+ MODULE_DESCRIPTION("PECI dimmpower driver");
++MODULE_LICENSE("GPL v2");
+diff --git a/drivers/hwmon/peci-dimmtemp.c b/drivers/hwmon/peci-dimmtemp.c
+index 9929bf84febd..300fb2899d3c 100644
+--- a/drivers/hwmon/peci-dimmtemp.c
++++ b/drivers/hwmon/peci-dimmtemp.c
+@@ -6,7 +6,6 @@
+ #include <linux/mfd/intel-peci-client.h>
+ #include <linux/module.h>
+ #include <linux/of_device.h>
+-#include <linux/mod_devicetable.h>
+ #include <linux/platform_device.h>
+ #include <linux/workqueue.h>
+ #include "peci-hwmon.h"
+@@ -54,6 +53,7 @@ static const u8 support_model[] = {
+ 	INTEL_FAM6_SIERRAFOREST,
+ 	INTEL_FAM6_RAPTORLAKE_S,
+ 	INTEL_FAM6_ALDERLAKE_S,
++	INTEL_FAM6_CLEARWATERFOREST,
+ };
+ 
+ static inline int read_ddr_dimm_temp_config(struct peci_dimmtemp *priv,
+@@ -101,6 +101,9 @@ static int get_dimm_temp(struct peci_dimmtemp *priv, int dimm_no)
+ 
+ 	priv->temp[dimm_no].value = cfg_data[dimm_order] * 1000;
+ 
++	ret = wakeup_peci(priv->mgr);
++	if(ret)
++		return ret;
+ 	/*
+ 	 * CPU can return invalid temperatures prior to BIOS-PCU handshake
+ 	 * RST_CPL4 completion so filter the invalid readings out.
+@@ -147,6 +150,7 @@ static int get_dimm_temp(struct peci_dimmtemp *priv, int dimm_no)
+ 	case INTEL_FAM6_GRANITERAPIDS:
+ 	case INTEL_FAM6_GRANITERAPIDSD:
+ 	case INTEL_FAM6_SIERRAFOREST:
++	case INTEL_FAM6_CLEARWATERFOREST:
+ 		re_msg.addr = priv->mgr->client->addr;
+ 		re_msg.rx_len = 4;
+ 		re_msg.msg_type = PECI_ENDPTCFG_TYPE_LOCAL_PCI;
+@@ -521,6 +525,7 @@ static int check_populated_dimms(struct peci_dimmtemp *priv)
+ 	case INTEL_FAM6_GRANITERAPIDS:
+ 	case INTEL_FAM6_GRANITERAPIDSD:
+ 	case INTEL_FAM6_SIERRAFOREST:
++	case INTEL_FAM6_CLEARWATERFOREST:
+ 		empty_data_wa = 0xFF;
+ 		break;
+ 	}
+@@ -581,7 +586,21 @@ static int create_dimm_temp_label(struct peci_dimmtemp *priv, int chan)
+ 	if (priv->mgr->gen_info->model == INTEL_FAM6_RAPTORLAKE_S ||
+ 	    priv->mgr->gen_info->model == INTEL_FAM6_ALDERLAKE_S) {
+ 		snprintf(priv->dimmtemp_label[chan], PECI_HWMON_LABEL_STR_LEN, "DIMM");
+-	} else {
++	}
++	else if (priv->mgr->gen_info->model == INTEL_FAM6_GRANITERAPIDS ||
++	         priv->mgr->gen_info->model == INTEL_FAM6_GRANITERAPIDSD ||
++	         priv->mgr->gen_info->model == INTEL_FAM6_SIERRAFOREST ||
++	         priv->mgr->gen_info->model == INTEL_FAM6_CLEARWATERFOREST)
++	{
++	   /*This will create two identical dimmtemp labels but they
++		 * will have the same input values since pcode reads at the
++		 * channel level, and not the DIMM leveL
++		 */
++		rank = chan / priv->gen_info->dimm_idx_max;
++                snprintf(priv->dimmtemp_label[chan], PECI_HWMON_LABEL_STR_LEN,"DIMM %c", 'A' + rank);
++         }
++	
++	else {
+ 		rank = chan / priv->gen_info->dimm_idx_max;
+ 		idx = chan % priv->gen_info->dimm_idx_max;
+ 		snprintf(priv->dimmtemp_label[chan], PECI_HWMON_LABEL_STR_LEN,
+@@ -645,6 +664,7 @@ static int create_dimm_temp_info(struct peci_dimmtemp *priv)
+ 	priv->temp_info.type = hwmon_temp;
+ 	priv->temp_info.config = priv->temp_config;
+ 
++	/* coverity[double_unlock : FALSE]*/
+ 	dev = devm_hwmon_device_register_with_info(priv->dev,
+ 						   priv->name,
+ 						   priv,
+@@ -722,13 +742,14 @@ static int peci_dimmtemp_probe(struct platform_device *pdev)
+ 	return ret;
+ }
+ 
+-static void peci_dimmtemp_remove(struct platform_device *pdev)
++static int peci_dimmtemp_remove(struct platform_device *pdev)
+ {
+ 	struct peci_dimmtemp *priv = dev_get_drvdata(&pdev->dev);
+ 
+ 	cancel_delayed_work_sync(&priv->work_handler);
+ 	destroy_workqueue(priv->work_queue);
+ 
++	return 0;
+ }
+ 
+ static const struct platform_device_id peci_dimmtemp_ids[] = {
+@@ -747,3 +768,4 @@ module_platform_driver(peci_dimmtemp_driver);
+ 
+ MODULE_AUTHOR("Jae Hyun Yoo <jae.hyun.yoo@linux.intel.com>");
+ MODULE_DESCRIPTION("PECI dimmtemp driver");
++MODULE_LICENSE("GPL v2");
+diff --git a/drivers/hwmon/peci-hwmon.h b/drivers/hwmon/peci-hwmon.h
+index f0735dc7ee7a..b10969e8af6f 100644
+--- a/drivers/hwmon/peci-hwmon.h
++++ b/drivers/hwmon/peci-hwmon.h
+@@ -773,4 +773,22 @@ static inline u32 peci_pcs_calc_plxy_time_window(u32 pl_tim_wnd_in_xn)
+ 	return ((x & 0x3) << 5) | (y & 0x1F);
+ }
+ 
++/**
++ * To wakeup_peci
++ *
++ **/
++static inline int wakeup_peci(struct  peci_client_manager *mgr)
++{
++	int ret=0;
++	u16 param=2;
++	u8 data[4];
++
++	memset(data,0, sizeof(data));
++	data[0]=0;
++
++	ret = peci_pcs_write(mgr, PECI_MBX_INDEX_WAKE_MODE_BIT, param, (u8 *)&data, sizeof(data));
++
++	return ret;
++}
++
+ #endif /* __PECI_HWMON_H */
+diff --git a/drivers/hwmon/peci-platformpower.c b/drivers/hwmon/peci-platformpower.c
+index c5cebae06aa2..8fc4d5bc75db 100644
+--- a/drivers/hwmon/peci-platformpower.c
++++ b/drivers/hwmon/peci-platformpower.c
+@@ -6,7 +6,6 @@
+ #include <linux/mfd/intel-peci-client.h>
+ #include <linux/module.h>
+ #include <linux/of_device.h>
+-#include <linux/mod_devicetable.h>
+ #include <linux/platform_device.h>
+ #include "peci-hwmon.h"
+ #ifdef CONFIG_SMART_MODULE
+@@ -22,7 +21,7 @@ enum PECI_PLATFORMPOWER_POWER_SENSOR_TYPES {
+ #define PECI_PLATFORMPOWER_POWER_CHANNEL_COUNT		1 /* Supported channels number. */
+ #define PECI_PLATFORMPOWER_ENERGY_CHANNEL_COUNT	1 /* Supported channels number. */
+ 
+-#define PECI_PLATFORMPOWER_POWER_SENSOR_COUNT	4 /* Supported sensors number. */
++#define PECI_PLATFORMPOWER_POWER_SENSOR_COUNT	5 /* Supported sensors number. */
+ #define PECI_PLATFORMPOWER_ENERGY_SENSOR_COUNT	1 /* Supported sensors number. */
+ 
+ #define PECI_PLATFORMPOWER_ENERGY_UNIT	0
+@@ -147,6 +146,7 @@ static const u8 peci_platformpower_models[] = {
+ 	INTEL_FAM6_GRANITERAPIDS,
+ 	INTEL_FAM6_GRANITERAPIDSD,
+ 	INTEL_FAM6_SIERRAFOREST,
++	INTEL_FAM6_CLEARWATERFOREST,
+ };
+ 
+ static const u8 peci_extended_energy_support_models[] = {
+@@ -528,6 +528,8 @@ peci_platformpower_read_max_power(void *ctx,
+ 	sensor_data->value = peci_pcs_xn_to_munits(power_info.bits.max_ppl1,
+ 						   priv->units.bits.pwr_unit);
+ 
++        
++
+ 	dev_dbg(priv->dev, "raw max power %u, unit %u, max power %dmW\n",
+ 		power_info.bits.max_ppl1, priv->units.bits.pwr_unit,
+ 		sensor_data->value);
+@@ -660,8 +662,15 @@ peci_platformpower_power_cfg[PECI_PLATFORMPOWER_POWER_CHANNEL_COUNT]
+ 			.write = NULL,
+ 		},
+ 		{
+-			.attribute = hwmon_power_cap,
+-			.config = HWMON_P_CAP,
++                        .attribute = hwmon_power_average_max,
++                        .config = HWMON_P_AVERAGE_MAX,
++                        .update_interval = UPDATE_INTERVAL_100MS,
++                        .read = peci_platformpower_read_max_power,
++                        .write = NULL,
++                },
++		{
++		        .attribute = hwmon_power_cap,
++                        .config = HWMON_P_CAP,
+ 			.update_interval = UPDATE_INTERVAL_100MS,
+ 			.read = peci_platformpower_get_power_limit,
+ 			.write = peci_platformpower_set_power_limit,
+@@ -745,9 +754,17 @@ peci_platformpower_read(struct device *dev, enum hwmon_sensor_types type,
+ 	if (!peci_platformpower_is_channel_valid(type, channel))
+ 		return -EOPNOTSUPP;
+ 
++	ret = wakeup_peci(priv->mgr);
++	if(ret)
++	{
++		dev_dbg(dev, "Error while reading Platformpower due to PECI wake-up failure, ret: %d\n", ret);
++		return ret;
++	}
++
+ 	/* Get sensor configuration and data. */
+ 	switch (type) {
+ 	case hwmon_power:
++		/* coverity[overrun-buffer-arg : FALSE]*/
+ 		ret = peci_sensor_get_ctx(attr, peci_platformpower_power_cfg[channel],
+ 					  &sensor_conf,
+ 					  priv->power_sensor_data_list[channel],
+@@ -755,6 +772,7 @@ peci_platformpower_read(struct device *dev, enum hwmon_sensor_types type,
+ 					  ARRAY_SIZE(peci_platformpower_power_cfg[channel]));
+ 		break;
+ 	case hwmon_energy:
++		/* coverity[overrun-buffer-arg : FALSE]*/
+ 		ret = peci_sensor_get_ctx(attr, peci_platformpower_energy_cfg[channel],
+ 					  &sensor_conf,
+ 					  priv->energy_sensor_data_list[channel],
+@@ -794,9 +812,17 @@ peci_platformpower_write(struct device *dev, enum hwmon_sensor_types type,
+ 	if (!peci_platformpower_is_channel_valid(type, channel))
+ 		return -EOPNOTSUPP;
+ 
++	ret = wakeup_peci(priv->mgr);
++	if(ret)
++	{
++		dev_dbg(dev, "Error while writing Platformpower due to PECI wake-up failure, ret: %d\n", ret);
++		return ret;
++	}
++
+ 	/* Get sensor configuration and data. */
+ 	switch (type) {
+ 	case hwmon_power:
++		/* coverity[overrun-buffer-arg : FALSE]*/
+ 		ret = peci_sensor_get_ctx(attr, peci_platformpower_power_cfg[channel],
+ 					  &sensor_conf,
+ 					  priv->power_sensor_data_list[channel],
+@@ -804,6 +830,7 @@ peci_platformpower_write(struct device *dev, enum hwmon_sensor_types type,
+ 					  ARRAY_SIZE(peci_platformpower_power_cfg[channel]));
+ 		break;
+ 	case hwmon_energy:
++		/* coverity[overrun-buffer-arg : FALSE]*/
+ 		ret = peci_sensor_get_ctx(attr, peci_platformpower_energy_cfg[channel],
+ 					  &sensor_conf,
+ 					  priv->energy_sensor_data_list[channel],
+@@ -851,11 +878,13 @@ peci_platformpower_is_visible(const void *data, enum hwmon_sensor_types type,
+ 	/* Get sensor configuration and data. */
+ 	switch (type) {
+ 	case hwmon_power:
++		/* coverity[overrun-buffer-arg : FALSE]*/
+ 		ret = peci_sensor_get_ctx(attr, peci_platformpower_power_cfg[channel],
+ 					  &sensor_conf, NULL, NULL,
+ 					  ARRAY_SIZE(peci_platformpower_power_cfg[channel]));
+ 		break;
+ 	case hwmon_energy:
++		/* coverity[overrun-buffer-arg : FALSE]*/
+ 		ret = peci_sensor_get_ctx(attr, peci_platformpower_energy_cfg[channel],
+ 					  &sensor_conf, NULL, NULL,
+ 					  ARRAY_SIZE(peci_platformpower_energy_cfg[channel]));
+@@ -886,6 +915,7 @@ static int request_throttling(const struct device *dev)
+ 
+ 	dev_dbg(dev, "Request max throttling\n");
+ 	priv->block_set_power_limit = true;
++	/* coverity[overrun-buffer-arg : FALSE]*/
+ 	ret = peci_sensor_get_ctx(hwmon_power_cap, peci_platformpower_power_cfg[0],
+ 				  &sensor_conf,
+ 				  priv->power_sensor_data_list[0],
+@@ -909,7 +939,8 @@ static int remove_throttling(const struct device *dev)
+ 	int ret;
+ 
+ 	dev_dbg(dev, "Remove max throttling\n");
+-	ret = peci_sensor_get_ctx(hwmon_power_cap, peci_platformpower_power_cfg[0],
++	 /* coverity[overrun-buffer-arg : FALSE]*/
++	 ret = peci_sensor_get_ctx(hwmon_power_cap, peci_platformpower_power_cfg[0],
+ 				  &sensor_conf,
+ 				  priv->power_sensor_data_list[0],
+ 				  &sensor_data,
+@@ -1052,7 +1083,7 @@ static int find_hwmon_dev(struct device *dev, void *data)
+ 	return 0;
+ }
+ 
+-static void peci_platformpower_remove(struct platform_device *pdev)
++static int peci_platformpower_remove(struct platform_device *pdev)
+ {
+ 	struct device *dev;
+ 	int ret;
+@@ -1065,6 +1096,7 @@ static void peci_platformpower_remove(struct platform_device *pdev)
+ 		put_device(dev);
+ 	}
+ 
++	return 0;
+ }
+ #endif /* CONFIG_SMART_MODULE */
+ 
+@@ -1086,3 +1118,4 @@ module_platform_driver(peci_platformpower_driver);
+ 
+ MODULE_AUTHOR("Zbigniew Lukwinski <zbigniew.lukwinski@linux.intel.com>");
+ MODULE_DESCRIPTION("PECI platformpower driver");
++MODULE_LICENSE("GPL v2");
+-- 
+2.43.0
+

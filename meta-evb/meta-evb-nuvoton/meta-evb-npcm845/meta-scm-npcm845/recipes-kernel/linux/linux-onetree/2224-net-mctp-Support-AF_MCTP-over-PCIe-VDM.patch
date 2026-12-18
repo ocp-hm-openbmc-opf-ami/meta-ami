@@ -1,0 +1,1395 @@
+From 4de7d3303d8a2b195c4a138c37574521e1c29a85 Mon Sep 17 00:00:00 2001
+From: Mia Lin <mimi05633@gmail.com>
+Date: Fri, 21 Aug 2026 09:19:09 +0000
+Subject: [PATCH] net: mctp: Support AF_MCTP over PCIe VDM
+
+Upstream-Status: Inappropriate [oe-specific]
+
+Signed-off-by: Mia Lin <mimi05633@gmail.com>
+---
+ drivers/misc/npcm-vdm/Kconfig      |    3 
+ drivers/misc/npcm-vdm/vdm_common.c |   49 ++--
+ drivers/misc/npcm-vdm/vdm_module.c |  240 +++++++++++++++++++-
+ drivers/misc/npcm-vdm/vdm_module.h |   18 +
+ drivers/net/mctp/Kconfig           |   11 +
+ drivers/net/mctp/Makefile          |    1 
+ drivers/net/mctp/mctp-pcie-vdm.c   |  434 ++++++++++++++++++------------------
+ include/linux/mctp-pcie-vdm.h      |   40 ++-
+ include/linux/nupcie.h             |  127 +++++++++++
+ net/mctp/route.c                   |   19 +-
+ 10 files changed, 671 insertions(+), 271 deletions(-)
+
+diff --git a/drivers/misc/npcm-vdm/Kconfig b/drivers/misc/npcm-vdm/Kconfig
+index 3cb4b173f835..299e8cfd6a24 100644
+--- a/drivers/misc/npcm-vdm/Kconfig
++++ b/drivers/misc/npcm-vdm/Kconfig
+@@ -10,6 +10,9 @@ config NPCM_VDM
+ 	help
+ 	  Say Y here if you want ioctl npcmx50 VDM on PCIe.
+ 
++	  When MCTP_TRANSPORT_PCIE_VDM is enabled this driver also registers
++	  an MCTP network device.
++
+ 	  To compile this driver as a module, choose M here: the
+ 	  module will be called npcmx50_vdm.
+ 
+diff --git a/drivers/misc/npcm-vdm/vdm_common.c b/drivers/misc/npcm-vdm/vdm_common.c
+index 8d714cc8ad2e..6e10eb14eeaa 100644
+--- a/drivers/misc/npcm-vdm/vdm_common.c
++++ b/drivers/misc/npcm-vdm/vdm_common.c
+@@ -369,30 +369,33 @@ int vdm_SendMessage(uint8_t route_type, uint16_t aBDF,uint8_t  *apData,uint32_t
+ 			currLength-=4;
+ 		}
+ 
+-		txData=0;
+-        idx=0;
+-		while(currLength)
++		if(currLength)
+ 		{
+-            /*
+-			txData |=*apData ;
+-			apData++;
+-			currLength--;
+-			txData = txData << 8;
+-            */
+-            /*
+-            txData |= (*apData << ((3 - currLength)*8));
+-            apData++;
+-            currLength--;
+-            */
+-
+-            txData |= (*apData << idx*8);
+-            idx++;
+-            apData++;
+-            currLength--;
++			txData=0;
++			idx=0;
++			while(currLength)
++			{
++				/*
++				txData |=*apData ;
++				apData++;
++				currLength--;
++				txData = txData << 8;
++				*/
++				/*
++				txData |= (*apData << ((3 - currLength)*8));
++				apData++;
++				currLength--;
++				*/
++
++				txData |= (*apData << idx*8);
++				idx++;
++				apData++;
++				currLength--;
++			}
++			//paddingBytesNum--;
++			//txData = txData << (paddingBytesNum*8);
++			iowrite32(txData, vdm_virt_addr + VDM_TXF_REG);
+ 		}
+-		//paddingBytesNum--;
+-		//txData = txData << (paddingBytesNum*8);
+-		iowrite32(txData, vdm_virt_addr + VDM_TXF_REG);
+ 
+         //Check if VDM Module is Enabled Before TX START
+         if(read_reg_bit(VDM_CNT_REG_VDM_ENABLE_BIT_POS, vdm_virt_addr + VDM_CNT_REG))
+@@ -497,7 +500,7 @@ uint32_t vdm_get_errors(void)
+ 
+ void vdm_clear_errors(uint32_t clear_errors_bitmap)
+ {
+-	if(VDM_ERR_FIFO_OVERFLOW | clear_errors_bitmap)
++	if(VDM_ERR_FIFO_OVERFLOW & clear_errors_bitmap)
+ 		clear_reg_bit(VDM_RX_FULL_BIT_POS, 
+ 			      vdm_virt_addr + VDM_STAT_REG);
+ }
+diff --git a/drivers/misc/npcm-vdm/vdm_module.c b/drivers/misc/npcm-vdm/vdm_module.c
+index 993b043cba86..a9dd53903abd 100644
+--- a/drivers/misc/npcm-vdm/vdm_module.c
++++ b/drivers/misc/npcm-vdm/vdm_module.c
+@@ -19,9 +19,15 @@
+ #include <linux/mfd/syscon.h>
+ #include <linux/uaccess.h>
+ #include <linux/sched/signal.h>
++#ifdef CONFIG_MCTP_TRANSPORT_PCIE_VDM
++#include <linux/err.h>
++#include <linux/mctp-pcie-vdm.h>
++#include <linux/nupcie.h>
++#else
+ #include "vdm_module.h"
+-#include "vdm_api.h"
+ #include "CircularBuffer.h"
++#endif
++#include "vdm_api.h"
+ #include "vdm_common.h"
+ #include <linux/delay.h>
+ 
+@@ -83,6 +89,7 @@ MODULE_PARM_DESC(vdm_bdf_debug_flag, "This is used for enabling/disabling logs f
+ #define VDM_STATUS_OPENED	0
+ #define VDM_STATUS_CLOSED	1
+ 
++#ifndef CONFIG_MCTP_TRANSPORT_PCIE_VDM
+ typedef struct my_struct {
+         struct list_head list;
+         uint16_t mBDF;
+@@ -96,6 +103,7 @@ typedef struct my_struct {
+         uint32_t dbg_counter;
+         wait_queue_head_t       in_data_available_wait;
+ } vdm_instance_t;
++#endif
+ 
+ extern unsigned long loops_per_jiffy;
+ unsigned long loops_per_jiffy_for_ndelay ;
+@@ -142,6 +150,146 @@ extern void __loop_nanodelay(unsigned long usecs);
+ 	if(vdm_debug_control && (BDF & vdm_bdf_debug_flag))                                   \
+             printk(KERN_DEBUG "%s():line %d: ox%X" f, __func__, __LINE__,BDF,## x);                   \
+ 
++#ifdef CONFIG_MCTP_TRANSPORT_PCIE_VDM
++/* MAX_PACKET_LENGTH is the VDMA packet limit, in dwords */
++#define MCTP_VDM_MAX_PKT_BYTES	(MAX_PACKET_LENGTH * sizeof(uint32_t))
++#define MCTP_VDM_RX_QUEUE_LEN	64
++
++struct mctp_vdm_rx_pkt {
++	struct list_head list;
++	uint32_t len;
++	uint8_t data[MCTP_VDM_MAX_PKT_BYTES];
++};
++
++static struct net_device *mctp_vdm_ndev;
++static LIST_HEAD(mctp_vdm_rx_queue);
++static uint32_t mctp_vdm_rx_queued;
++/* packet currently being assembled from vdma buffer chunks */
++static struct mctp_vdm_rx_pkt *mctp_vdm_rx_partial;
++static uint8_t mctp_vdm_rx_drop;
++
++static void mctp_vdm_rx_flush(void)
++{
++	struct mctp_vdm_rx_pkt *pkt, *tmp;
++	unsigned long flags;
++	LIST_HEAD(pkts);
++
++	spin_lock_irqsave(&lock, flags);
++	list_splice_init(&mctp_vdm_rx_queue, &pkts);
++	mctp_vdm_rx_queued = 0;
++	kfree(mctp_vdm_rx_partial);
++	mctp_vdm_rx_partial = NULL;
++	mctp_vdm_rx_drop = 0;
++	spin_unlock_irqrestore(&lock, flags);
++
++	list_for_each_entry_safe(pkt, tmp, &pkts, list)
++		kfree(pkt);
++}
++
++/* Called with lock held, once per chunk of a received packet. Only whole
++ * packets are queued, so dropping one never desynchronises the framing.
++ */
++static void mctp_vdm_rx_chunk(uint32_t *data, uint32_t num_words, uint8_t last)
++{
++	struct mctp_vdm_rx_pkt *pkt = mctp_vdm_rx_partial;
++	uint32_t len = num_words * sizeof(uint32_t);
++
++	if (!pkt && !mctp_vdm_rx_drop) {
++		pkt = kmalloc(sizeof(*pkt), GFP_ATOMIC);
++		if (pkt)
++			pkt->len = 0;
++		else
++			mctp_vdm_rx_drop = 1;
++		mctp_vdm_rx_partial = pkt;
++	}
++
++	if (pkt) {
++		if (pkt->len + len <= sizeof(pkt->data)) {
++			memcpy(&pkt->data[pkt->len], data, len);
++			pkt->len += len;
++		} else {
++			mctp_vdm_rx_drop = 1;
++		}
++	}
++
++	if (!last)
++		return;
++
++	mctp_vdm_rx_partial = NULL;
++
++	if (mctp_vdm_rx_drop || mctp_vdm_rx_queued >= MCTP_VDM_RX_QUEUE_LEN) {
++		mctp_vdm_rx_drop = 0;
++		mctp_vdm_ndev->stats.rx_dropped++;
++		kfree(pkt);
++		return;
++	}
++
++	list_add_tail(&pkt->list, &mctp_vdm_rx_queue);
++	mctp_vdm_rx_queued++;
++}
++
++static int mctp_vdm_send_packet(struct device *dev, u8 *data, size_t len)
++{
++	unsigned long flags;
++	uint8_t route_type;
++	uint16_t bdf;
++	int ret;
++
++	/* the buffer is in wire (big endian) format: vdm_SendMessage() wants the
++	 * whole TLP type field, not just the routing bits
++	 */
++	route_type = data[0] & PCIe_HEADER_ROUTE_FIELD_MASK;
++	bdf = (data[8] << 8) | data[9];
++
++	spin_lock_irqsave(&lock, flags);
++	if (vdm_is_in_reset())
++		ret = -EIO;
++	else if (disable_TX)
++		ret = -EBUSY;
++	else if (vdm_SendMessage(route_type, bdf, data, len))
++		ret = -EIO;
++	else
++		ret = 0;
++	spin_unlock_irqrestore(&lock, flags);
++
++	return ret;
++}
++
++static u8 *mctp_vdm_recv_packet(struct device *dev)
++{
++	struct mctp_vdm_rx_pkt *pkt = NULL;
++	unsigned long flags;
++
++	spin_lock_irqsave(&lock, flags);
++	if (!list_empty(&mctp_vdm_rx_queue)) {
++		pkt = list_first_entry(&mctp_vdm_rx_queue,
++				       struct mctp_vdm_rx_pkt, list);
++		list_del(&pkt->list);
++		mctp_vdm_rx_queued--;
++	}
++	spin_unlock_irqrestore(&lock, flags);
++
++	return pkt ? pkt->data : ERR_PTR(-ENODATA);
++}
++
++static void mctp_vdm_free_packet(void *packet)
++{
++	kfree((uint8_t *)packet - offsetof(struct mctp_vdm_rx_pkt, data));
++}
++
++static void mctp_vdm_uninit(struct device *dev)
++{
++	mctp_vdm_rx_flush();
++}
++
++static const struct mctp_pcie_vdm_ops mctp_vdm_ops = {
++	.send_packet = mctp_vdm_send_packet,
++	.recv_packet = mctp_vdm_recv_packet,
++	.free_packet = mctp_vdm_free_packet,
++	.uninit = mctp_vdm_uninit,
++};
++#endif
++
+ #ifndef CONFIG_ARM64
+ /* function : ndelay
+  *
+@@ -263,7 +411,11 @@ static void _vdm_close(void)
+ 		{
+ 			pVDM_Instance = list_entry(pList, vdm_instance_t, list);
+ 			cbInit(&pVDM_Instance->circularBuffer, (pVDM_Instance->mprxBufferLength/sizeof(uint32_t)) ,
+-			            		pVDM_Instance->mprxBuffer , sizeof(uint32_t),memcpy,copy_to_user_wrapper);
++#ifdef CONFIG_MCTP_TRANSPORT_PCIE_VDM
++						pVDM_Instance->mprxBuffer, sizeof(uint32_t), memcpy, memcpy);
++#else
++						pVDM_Instance->mprxBuffer , sizeof(uint32_t),memcpy,copy_to_user_wrapper);
++#endif
+ 			pVDM_Instance->BDF_is_set = 0;
+ 		}
+ 
+@@ -302,12 +454,6 @@ static ssize_t vdm_read(struct file *filp, char *buf, size_t count, loff_t *f_po
+ 			goto unlock_and_exit;
+ 		}
+ 
+-		if (signal_pending(current))
+-		{
+-			ret = -EINTR;
+-			goto unlock_and_exit;
+-		}
+-
+ 		num_of_items_to_read_from_buff = cbRead(&pVDM_Instance->circularBuffer, buf, count);
+ 
+ 		ret = num_of_items_to_read_from_buff<<2;
+@@ -341,9 +487,11 @@ static ssize_t vdm_read(struct file *filp, char *buf, size_t count, loff_t *f_po
+ 			schedule_delayed_work(&reset_poll_work, RESET_POLL_TICK_mS);
+ 		}
+ 
++		/* coverity[double_unlock : lock is re-acquired at the top of the loop] */
+ 		spin_unlock_irqrestore(&lock, flags);
+ 
+                 VDM_DEBUG_LOG(tBDF,"Going event interruptible state \n");
++		/* coverity[double_unlock : wait queue lock is managed internally by wait_event] */
+ 		wait_event_interruptible( pVDM_Instance->in_data_available_wait ,
+ 				(vdm_is_in_reset() || ( 0 != cbGetNumOfElements(&pVDM_Instance->circularBuffer) ) ));
+ 	}
+@@ -353,6 +501,7 @@ static ssize_t vdm_read(struct file *filp, char *buf, size_t count, loff_t *f_po
+ 	if(pVDM_Instance->last_errors)
+ 		ret = -EIO;
+ 
++	/* coverity[double_unlock : lock is held on every path reaching this label] */
+ 	spin_unlock_irqrestore(&lock,   flags);
+ 	return (ret);
+ }
+@@ -406,16 +555,23 @@ static ssize_t vdm_write( struct file *filp, const char *buf, size_t count, loff
+ 		goto failed;
+ 	}
+ 
+-#ifdef FULL_PCIE_VDM_HEADER
++#if defined(FULL_PCIE_VDM_HEADER) && defined(CONFIG_MCTP_TRANSPORT_PCIE_VDM)
++	memcpy(pVDM_Instance->mptxBuffer, buf, count);
++#elif defined(FULL_PCIE_VDM_HEADER)
+ 	if(copy_from_user(pVDM_Instance->mptxBuffer, buf, count))
++	{
++		ret = -EFAULT;
++                VDM_DEBUG_LOG(tBDF,"Failed for copying data from user\n");
++		goto failed;
++	}
+ #else
+ 	if(copy_from_user( pVDM_Instance->mptxBuffer , &buf[1] , count-1))
+-#endif
+ 	{
+ 		ret = -EFAULT;
+                 VDM_DEBUG_LOG(tBDF,"Failed for copying data from user\n");
+ 		goto failed;
+ 	}
++#endif
+ 
+ #ifndef FULL_PCIE_VDM_HEADER
+ 	if(0 == pVDM_Instance->BDF_is_set)
+@@ -540,7 +696,11 @@ static long vdm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+                 break;
+         	}
+             cbInit(&pVDM_Instance->circularBuffer, (pVDM_Instance->mprxBufferLength/sizeof(uint32_t)) ,
+-            		pVDM_Instance->mprxBuffer , sizeof(uint32_t),memcpy,copy_to_user_wrapper);
++#ifdef CONFIG_MCTP_TRANSPORT_PCIE_VDM
++					pVDM_Instance->mprxBuffer, sizeof(uint32_t), memcpy, memcpy);
++#else
++					pVDM_Instance->mprxBuffer , sizeof(uint32_t),memcpy,copy_to_user_wrapper);
++#endif
+ 
+             break;
+ 
+@@ -573,6 +733,11 @@ static long vdm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+         	_vdm_close();
+         	vdm_reset();
+         	_vdm_open();
++			pVDM_Instance->last_errors &= (~PCIE_VDM_ERR_BUS_RESET_OCCURED);
++			if (vdm_is_in_reset())
++			{
++				pVDM_Instance->last_errors |= PCIE_VDM_ERR_BUS_RESET_OCCURED;
++			}
+         	break;
+ 
+         case PCIE_VDM_SET_RESET_DETECT_POLL:
+@@ -592,7 +757,11 @@ static long vdm_ioctl(struct file *filp, unsigned int cmd, unsigned long arg)
+         			vdm_clear_errors(VDM_ERR_FIFO_OVERFLOW);
+         		if(PCIE_VDM_ERR_USER_BUFFER_OVERFLOW & last_errors)
+ 				cbInit(&pVDM_Instance->circularBuffer, (pVDM_Instance->mprxBufferLength/sizeof(uint32_t)) ,
+-                    		pVDM_Instance->mprxBuffer , sizeof(uint32_t),memcpy,copy_to_user_wrapper);
++#ifdef CONFIG_MCTP_TRANSPORT_PCIE_VDM
++						pVDM_Instance->mprxBuffer, sizeof(uint32_t), memcpy, memcpy);
++#else
++						pVDM_Instance->mprxBuffer , sizeof(uint32_t),memcpy,copy_to_user_wrapper);
++#endif
+         		pVDM_Instance->last_errors &= (~last_errors);
+         	}
+         	break;
+@@ -652,7 +821,11 @@ static int vdm_open(struct inode *inode, struct file *filp)
+ 	init_waitqueue_head(&pVDM_Instance->in_data_available_wait);
+ 
+ 	cbInit(&pVDM_Instance->circularBuffer, (pVDM_Instance->mprxBufferLength/sizeof(uint32_t)) ,
++#ifdef CONFIG_MCTP_TRANSPORT_PCIE_VDM
++			pVDM_Instance->mprxBuffer, sizeof(uint32_t), memcpy, memcpy);
++#else
+ 			pVDM_Instance->mprxBuffer , sizeof(uint32_t),memcpy,copy_to_user_wrapper);
++#endif
+ 
+ 	filp->private_data=pVDM_Instance;
+ 	INIT_LIST_HEAD(&pVDM_Instance->list);
+@@ -773,6 +946,13 @@ static void receive_packet_func(uint16_t aBDF , uint32_t *data , uint32_t NumOfW
+ 	vdm_instance_t *pVDM_Instance;
+         uint32_t tBDF = aBDF;
+ 
++#ifdef CONFIG_MCTP_TRANSPORT_PCIE_VDM
++	if (mctp_vdm_ndev) {
++		mctp_vdm_rx_chunk(data, NumOfWords, isThisLastDataInPacket);
++		return;
++	}
++#endif
++
+ 	// find instance with proper BDF
+ 	list_for_each(pList, &vdm_instances_list)
+ 	{
+@@ -820,6 +1000,10 @@ static void vdm_tasklet_function( unsigned long data )
+ 	spin_lock_irqsave(&lock,   flags);
+ 	vdma_copy_packets_from_buffer(receive_packet_func);
+ 	spin_unlock_irqrestore(&lock,   flags);
++#ifdef CONFIG_MCTP_TRANSPORT_PCIE_VDM
++	if (mctp_vdm_ndev)
++		mctp_pcie_vdm_receive_packet(mctp_vdm_ndev);
++#endif
+ }
+ 
+ /* function : vdm_tasklet_function
+@@ -836,6 +1020,10 @@ static void vdm_tasklet_function_with_overflow( unsigned long data )
+ 
+ 	vdma_copy_packets_from_buffer_with_overflow(receive_packet_func);
+ 	spin_unlock_irqrestore(&lock,   flags);
++#ifdef CONFIG_MCTP_TRANSPORT_PCIE_VDM
++	if (mctp_vdm_ndev)
++		mctp_pcie_vdm_receive_packet(mctp_vdm_ndev);
++#endif
+ 
+ }
+ 
+@@ -941,8 +1129,10 @@ static int vdm_probe(struct platform_device *pdev)
+ {
+     int ret=0;
+ 
+-    if(pdev == NULL)
++    if(pdev == NULL) {
+ 	pr_info("<1> vdm probe ERROR : pdev=NULL\n");
++	return -EINVAL;
++    }
+ 
+     vdm_pdev=pdev;
+ 
+@@ -1222,10 +1412,23 @@ static int vdm_init(void)
+         goto device_create_failed;
+ 	}
+ 
++#ifdef CONFIG_MCTP_TRANSPORT_PCIE_VDM
++	mctp_vdm_ndev = mctp_pcie_vdm_add_dev(&vdm_pdev->dev, &mctp_vdm_ops);
++	if (IS_ERR(mctp_vdm_ndev)) {
++		ret = PTR_ERR(mctp_vdm_ndev);
++		mctp_vdm_ndev = NULL;
++		goto mctp_add_dev_failed;
++	}
++#endif
++
+ 	pr_info("NPCM VDM driver probed\n");
+ 
+ 	return 0;
+ 
++#ifdef CONFIG_MCTP_TRANSPORT_PCIE_VDM
++mctp_add_dev_failed:
++	device_destroy(vdm_class, vdm_dev);
++#endif
+ device_create_failed:
+ 	class_destroy(vdm_class);
+ class_create_failed:
+@@ -1268,6 +1471,17 @@ static void vdm_exit(void)
+ 	destroy_workqueue(my_workqueue);
+ #endif
+ 	_vdm_close();
++
++#ifdef CONFIG_MCTP_TRANSPORT_PCIE_VDM
++	/* tasklets are stopped by now, so the net device is unreferenced */
++	if (mctp_vdm_ndev) {
++		struct net_device *ndev = mctp_vdm_ndev;
++
++		mctp_vdm_ndev = NULL;
++		mctp_pcie_vdm_remove_dev(ndev);
++	}
++#endif
++
+ 	// clear list of vdm_instances
+ 	list_for_each(pList, &vdm_instances_list)
+ 	{
+diff --git a/drivers/misc/npcm-vdm/vdm_module.h b/drivers/misc/npcm-vdm/vdm_module.h
+index 18461517e9a4..8924a3b1c1ae 100644
+--- a/drivers/misc/npcm-vdm/vdm_module.h
++++ b/drivers/misc/npcm-vdm/vdm_module.h
+@@ -8,6 +8,24 @@
+ #ifndef _VDM_MODULE_H_
+ #define _VDM_MODULE_H_
+ 
++#ifdef CONFIG_MCTP_TRANSPORT_PCIE_VDM
++#include "CircularBuffer.h"
++
++typedef struct my_struct {
++        struct list_head list;
++        uint16_t mBDF;
++        uint8_t *mprxBuffer;
++        uint8_t BDF_is_set;
++        uint32_t mprxBufferLength;
++        uint8_t *mptxBuffer;
++        uint32_t mptxBufferLength;
++        CircularBuffer_t circularBuffer;
++        uint32_t last_errors;
++        uint32_t dbg_counter;
++        wait_queue_head_t       in_data_available_wait;
++} vdm_instance_t;
++#endif
++
+ typedef struct
+ {
+     uint8_t bus, device, function;
+diff --git a/drivers/net/mctp/Kconfig b/drivers/net/mctp/Kconfig
+index 569cb5cfba62..3a48446e4ac2 100644
+--- a/drivers/net/mctp/Kconfig
++++ b/drivers/net/mctp/Kconfig
+@@ -52,6 +52,17 @@ config MCTP_TRANSPORT_USB
+ 	  MCTP-over-USB interfaces are peer-to-peer, so each interface
+ 	  represents a physical connection to one remote MCTP endpoint.
+ 
++config MCTP_TRANSPORT_PCIE_VDM
++	tristate "MCTP PCIe VDM transport"
++	help
++	  Provides the MCTP-over-PCIe-VDM transport binding core, from DMTF
++	  specification DSP0238. It exposes an interface for PCIe VDM hardware
++	  drivers (such as the Nuvoton NPCM VDM driver) to register an MCTP
++	  network device.
++
++	  Say y here if you need MCTP connectivity over PCIe VDM. To compile as
++	  a module, use m; the module will be called mctp-pcie-vdm.
++
+ endmenu
+ 
+ endif
+diff --git a/drivers/net/mctp/Makefile b/drivers/net/mctp/Makefile
+index c36006849a1e..4acd04d7eb32 100644
+--- a/drivers/net/mctp/Makefile
++++ b/drivers/net/mctp/Makefile
+@@ -2,3 +2,4 @@ obj-$(CONFIG_MCTP_SERIAL) += mctp-serial.o
+ obj-$(CONFIG_MCTP_TRANSPORT_I2C) += mctp-i2c.o
+ obj-$(CONFIG_MCTP_TRANSPORT_I3C) += mctp-i3c.o
+ obj-$(CONFIG_MCTP_TRANSPORT_USB) += mctp-usb.o
++obj-$(CONFIG_MCTP_TRANSPORT_PCIE_VDM) += mctp-pcie-vdm.o
+diff --git a/drivers/net/mctp/mctp-pcie-vdm.c b/drivers/net/mctp/mctp-pcie-vdm.c
+index 0b881b0..527c2b2 100644
+--- a/drivers/net/mctp/mctp-pcie-vdm.c
++++ b/drivers/net/mctp/mctp-pcie-vdm.c
+@@ -4,72 +4,41 @@
+  *
+  * DSP0238 is available at:
+  * https://www.dmtf.org/sites/default/files/standards/documents/DSP0238_1.2.0.pdf
+- *
+  */
+-#include <linux/bitfield.h>
++
+ #include <linux/bitops.h>
+-#include <linux/byteorder/generic.h>
+-#include <linux/dynamic_debug.h>
+-#include <linux/fs.h>
+-#include <linux/hashtable.h>
++#include <linux/err.h>
+ #include <linux/if_arp.h>
+ #include <linux/if_ether.h>
+-#include <linux/kthread.h>
+-#include <linux/list.h>
+ #include <linux/mctp-pcie-vdm.h>
+ #include <linux/module.h>
+-#include <linux/mutex.h>
+ #include <linux/netdevice.h>
+-#include <linux/notifier.h>
+-#include <linux/pci.h>
+-#include <linux/platform_device.h>
+-#include <linux/printk.h>
+-#include <linux/ptr_ring.h>
+ #include <linux/skbuff.h>
+-#include <linux/stddef.h>
+ #include <linux/types.h>
+-#include <linux/wait.h>
+-#include <linux/workqueue.h>
+ #include <net/mctp.h>
+ #include <net/mctpdevice.h>
+ 
+-// 64bytes mctp payload + 4bytes mctp header
++#include <linux/printk.h>
++
++/* dev->mtu covers the MCTP header plus payload */
+ #define MCTP_PCIE_VDM_MIN_MTU (64 + 4)
+-#define MCTP_PCIE_VDM_MAX_MTU 512
+-/* 16byte */
++#define MCTP_PCIE_VDM_MAX_MTU (512 + 4)
++
++/* 3 PCIe specific dwords plus the dword holding the MCTP header */
+ #define MCTP_PCIE_VDM_HDR_SIZE 16
+-#define MCTP_PAYLOAD_IC_TYPE_SIZE 1
+-#define MCTP_RECEIVE_PKT_TIMEOUT_MS 5
+ 
+ #define MCTP_PCIE_VDM_NET_DEV_TX_QUEUE_LEN 1100
+-#define MCTP_PCIE_VDM_DEV_TX_QUEUE_SIZE 64
+ 
+ #define MCTP_PCIE_VDM_FMT_4DW 0x3
+ #define MCTP_PCIE_VDM_TYPE_MSG 0x10
+ #define MCTP_PCIE_VDM_CODE 0x0
+-/* PCIe VDM message code */
+ #define MCTP_PCIE_VDM_MSG_CODE 0x7F
+ #define MCTP_PCIE_VDM_VENDOR_ID 0x1AB4
+-/* MCTP message type */
++#define MCTP_PCIE_VDM_ROUTE_MASK GENMASK(2, 0)
++
+ #define MCTP_MSG_TYPE_MASK GENMASK(6, 0)
+-#define MCTP_PCIE_VDM_MSG_TYPE 0x7E
+-
+-#define MCTP_PCIE_SWAP_NET_ENDIAN(arr, len)       \
+-	do {                                      \
+-		u32 *p = (u32 *)(arr);            \
+-		for (int i = 0; i < (len); i++) { \
+-			p[i] = htonl(p[i]);       \
+-		}                                 \
+-	} while (0)
+-
+-#define MCTP_PCIE_SWAP_LITTLE_ENDIAN(arr, len)      \
+-	do {                                      \
+-		u32 *p = (u32 *)(arr);            \
+-		for (int i = 0; i < (len); i++) { \
+-			p[i] = ntohl(p[i]);       \
+-			p[i] = cpu_to_le32(p[i]); \
+-		}                                 \
+-	} while (0)
++#define MCTP_MSG_TYPE_CONTROL 0x00
++#define MCTP_CTRL_HDR_FLAG_RQ BIT(7)
+ 
+ enum mctp_pcie_vdm_route_type {
+ 	MCTP_PCIE_VDM_ROUTE_TO_RC = 0,
+@@ -77,6 +46,20 @@ enum mctp_pcie_vdm_route_type {
+ 	MCTP_PCIE_VDM_BROADCAST_FROM_RC = 3,
+ };
+ 
++enum mctp_ctrl_command_code {
++	MCTP_CTRL_CMD_PREPARE_ENDPOINT_DISCOVERY = 0x0B,
++	MCTP_CTRL_CMD_ENDPOINT_DISCOVERY = 0x0C,
++	MCTP_CTRL_CMD_DISCOVERY_NOTIFY = 0x0D,
++};
++
++struct mctp_ctrl_hdr {
++	u8 rq_dgram_inst;
++	u8 command_code;
++};
++
++/* Bitfield layout assumes a little endian host; the wire format is produced by
++ * byte swapping each dword in mctp_pcie_vdm_hdr_to_wire().
++ */
+ struct mctp_pcie_vdm_hdr {
+ 	u32 length : 10, rsvd0 : 2, attr : 2, ep : 1, td : 1, rsvd1 : 4, tc : 3,
+ 		rsvd2 : 1, route_type : 5, fmt : 2, rsvd3 : 1;
+@@ -101,124 +84,152 @@ static const struct mctp_pcie_vdm_hdr mctp_pcie_vdm_hdr_template = {
+ 	.attr = 0,
+ };
+ 
+-static void mctp_pcie_vdm_display_skb_buff_data(struct sk_buff *skb)
++static void mctp_pcie_vdm_hdr_to_wire(struct mctp_pcie_vdm_hdr *hdr)
+ {
+-	int i = 0;
++	u32 *dw = (u32 *)hdr;
++	unsigned int i;
+ 
+-	while ((i + 4) < skb->len) {
+-		pr_debug("%02x %02x %02x %02x\n", skb->data[i],
+-			 skb->data[i + 1], skb->data[i + 2], skb->data[i + 3]);
+-		i += 4;
+-	}
++	for (i = 0; i < sizeof(*hdr) / sizeof(u32); i++)
++		dw[i] = cpu_to_be32(dw[i]);
++}
+ 
+-	char buf[16] = { 0 };
+-	char *p = buf;
++static void mctp_pcie_vdm_hdr_from_wire(struct mctp_pcie_vdm_hdr *hdr)
++{
++	u32 *dw = (u32 *)hdr;
++	unsigned int i;
+ 
+-	while (i < skb->len) {
+-		p += snprintf(p, sizeof(buf) - (p - buf), "%02x ",
+-			      skb->data[i]);
+-		i++;
++	for (i = 0; i < sizeof(*hdr) / sizeof(u32); i++)
++		dw[i] = be32_to_cpu(dw[i]);
++}
++
++/* DSP0238 requires the discovery control messages to use a specific PCIe
++ * routing; infer it when the link layer address does not carry one.
++ */
++static u8 mctp_pcie_vdm_infer_route(const struct sk_buff *skb)
++{
++	const struct mctp_ctrl_hdr *chdr;
++	const struct mctp_hdr *mhdr;
++	const u8 *msg_type;
++
++	if (skb->len < sizeof(*mhdr) + sizeof(*msg_type) + sizeof(*chdr))
++		return MCTP_PCIE_VDM_ROUTE_BY_ID;
++
++	mhdr = (const struct mctp_hdr *)skb->data;
++	if (!(mhdr->flags_seq_tag & MCTP_HDR_FLAG_SOM))
++		return MCTP_PCIE_VDM_ROUTE_BY_ID;
++
++	msg_type = skb->data + sizeof(*mhdr);
++	if ((*msg_type & MCTP_MSG_TYPE_MASK) != MCTP_MSG_TYPE_CONTROL)
++		return MCTP_PCIE_VDM_ROUTE_BY_ID;
++
++	chdr = (const struct mctp_ctrl_hdr *)(msg_type + sizeof(*msg_type));
++
++	switch (chdr->command_code) {
++	case MCTP_CTRL_CMD_PREPARE_ENDPOINT_DISCOVERY:
++	case MCTP_CTRL_CMD_ENDPOINT_DISCOVERY:
++		return (chdr->rq_dgram_inst & MCTP_CTRL_HDR_FLAG_RQ) ?
++			       MCTP_PCIE_VDM_BROADCAST_FROM_RC :
++			       MCTP_PCIE_VDM_ROUTE_TO_RC;
++	case MCTP_CTRL_CMD_DISCOVERY_NOTIFY:
++		if (chdr->rq_dgram_inst & MCTP_CTRL_HDR_FLAG_RQ)
++			return MCTP_PCIE_VDM_ROUTE_TO_RC;
++		break;
++	default:
++		break;
+ 	}
+-	pr_debug("%s\n", buf);
++
++	return MCTP_PCIE_VDM_ROUTE_BY_ID;
+ }
+ 
+-static int mctp_pcie_vdm_xmit(struct net_device *ndev, struct sk_buff *skb)
++static int mctp_pcie_vdm_hdr_create(struct sk_buff *skb, struct net_device *ndev,
++				    unsigned short type, const void *daddr,
++				    const void *saddr, unsigned int len)
+ {
+-	struct net_device_stats *stats;
++	const u8 *dest_addr = daddr;
++	const u8 *src_addr = saddr;
++	struct mctp_pcie_vdm_hdr *hdr;
++	u8 route;
++
++	route = mctp_pcie_vdm_infer_route(skb);
++	if (dest_addr && dest_addr[0] != MCTP_PCIE_VDM_ROUTE_AUTO)
++		route = dest_addr[0] & MCTP_PCIE_VDM_ROUTE_MASK;
++
++	hdr = skb_push(skb, sizeof(*hdr));
++	memcpy(hdr, &mctp_pcie_vdm_hdr_template, sizeof(*hdr));
++
++	hdr->route_type = (hdr->route_type & ~MCTP_PCIE_VDM_ROUTE_MASK) | route;
++	if (dest_addr)
++		hdr->pci_target_id = dest_addr[1] << 8 | dest_addr[2];
++	if (src_addr)
++		hdr->pci_req_id = src_addr[1] << 8 | src_addr[2];
++
++	return 0;
++}
++
++static int mctp_pcie_vdm_xmit(struct net_device *ndev, struct sk_buff *skb,
++			      unsigned int tx_len)
++{
++	struct mctp_pcie_vdm_dev *vdm_dev = netdev_priv(ndev);
+ 	struct mctp_pcie_vdm_hdr *hdr;
+-	struct mctp_pcie_vdm_dev *vdm_dev;
+-	u8 *hdr_byte;
+-	u16 payload_len_dw;
+-	u16 payload_len_byte;
+-	int rc;
+ 
+-	stats = &ndev->stats;
+-	vdm_dev = netdev_priv(ndev);
+ 	hdr = (struct mctp_pcie_vdm_hdr *)skb->data;
+-	hdr_byte = skb->data;
+-	payload_len_dw = (ALIGN(skb->len, sizeof(u32)) - MCTP_PCIE_VDM_HDR_SIZE) / sizeof(u32);
+-	payload_len_byte = skb->len - MCTP_PCIE_VDM_HDR_SIZE;
++	/* the dword holding the MCTP header is part of the 4DW TLP header and
++	 * so is not counted in the PCIe payload length
++	 */
++	hdr->length = (tx_len - MCTP_PCIE_VDM_HDR_SIZE) / sizeof(u32);
++	hdr->tag_pad_len = tx_len - skb->len;
+ 
+-	hdr->length = payload_len_dw;
+-	hdr->tag_pad_len =
+-		ALIGN(payload_len_byte, sizeof(u32)) - payload_len_byte;
+-	pr_debug("%s: skb len %d pad len %d\n", __func__, skb->len,
+-		 hdr->tag_pad_len);
+-	MCTP_PCIE_SWAP_NET_ENDIAN((u32 *)hdr,
+-				  sizeof(struct mctp_pcie_vdm_hdr) / sizeof(u32));
++	mctp_pcie_vdm_hdr_to_wire(hdr);
+ 
+-	mctp_pcie_vdm_display_skb_buff_data(skb);
+-	rc = vdm_dev->callback_ops->send_packet(vdm_dev->dev, skb->data, payload_len_dw * sizeof(u32));
++	print_hex_dump_debug("mctp-vdm tx: ", DUMP_PREFIX_OFFSET, 16, 1,
++				skb->data, tx_len, false);
+ 
+-	if (rc) {
+-		pr_debug("%s: failed to send packet, rc %d\n", __func__, rc);
+-		stats->tx_errors++;
+-		if (rc != -ENOSPC && rc != -EBUSY)
+-			stats->tx_dropped++;
+-	} else {
+-		stats->tx_packets++;
+-		stats->tx_bytes += (skb->len - sizeof(struct mctp_pcie_vdm_hdr));
+-	}
+-	return rc;
++	return vdm_dev->callback_ops->send_packet(vdm_dev->dev, skb->data,
++						  tx_len);
+ }
+ 
+ static netdev_tx_t mctp_pcie_vdm_start_xmit(struct sk_buff *skb,
+ 					    struct net_device *ndev)
+ {
++	struct net_device_stats *stats = &ndev->stats;
++	unsigned int tx_len, payload_len;
+ 	int rc;
+ 
+-	pr_debug("%s: skb len %u\n", __func__, skb->len);
++	if (skb->len < MCTP_PCIE_VDM_HDR_SIZE) {
++		stats->tx_dropped++;
++		dev_kfree_skb_any(skb);
++		return NETDEV_TX_OK;
++	}
+ 
+-	if (skb) {
+-		rc = mctp_pcie_vdm_xmit(ndev, skb);
+-		if (rc)
+-			pr_debug("%s: failed to send packet, rc %d\n", __func__, rc);
+-		/*
+-		 * Always drop the skb instead of returning NETDEV_TX_BUSY on
+-		 * failure, since returning BUSY causes the qdisc to requeue
+-		 * and retry the same packet indefinitely.
+-		 */
+-		kfree_skb(skb);
++	tx_len = ALIGN(skb->len, sizeof(u32));
++	payload_len = skb->len - sizeof(struct mctp_pcie_vdm_hdr);
++
++	if (skb_padto(skb, tx_len)) {
++		/* skb has been freed */
++		stats->tx_dropped++;
++		return NETDEV_TX_OK;
++	}
++
++	rc = mctp_pcie_vdm_xmit(ndev, skb, tx_len);
++	if (rc) {
++		netdev_dbg(ndev, "failed to send packet: %d\n", rc);
++		stats->tx_errors++;
++	} else {
++		stats->tx_packets++;
++		stats->tx_bytes += payload_len;
+ 	}
++
++	dev_kfree_skb_any(skb);
+ 	return NETDEV_TX_OK;
+ }
+ 
+ static void mctp_pcie_vdm_uninit(struct net_device *ndev)
+ {
+-	struct mctp_pcie_vdm_dev *vdm_dev;
++	struct mctp_pcie_vdm_dev *vdm_dev = netdev_priv(ndev);
+ 
+-	vdm_dev = netdev_priv(ndev);
+-	pr_info("%s: uninitializing vdm_dev %s\n", __func__,
+-		ndev->name);
+ 	vdm_dev->callback_ops->uninit(vdm_dev->dev);
+ }
+ 
+-static int mctp_pcie_vdm_hdr_create(struct sk_buff *skb,
+-				    struct net_device *ndev,
+-				    unsigned short type, const void *daddr,
+-				    const void *saddr, unsigned int len)
+-{
+-	u8 dest_addr[3] = {0};
+-	struct mctp_pcie_vdm_hdr *hdr =
+-		(struct mctp_pcie_vdm_hdr *)skb_push(skb, sizeof(*hdr));
+-
+-	pr_debug("%s type %d len %d\n", __func__, type, len);
+-	memcpy(hdr, &mctp_pcie_vdm_hdr_template, sizeof(*hdr));
+-	if (daddr) {
+-		memcpy(dest_addr, (u8 *)daddr, sizeof(dest_addr));
+-		hdr->route_type |= dest_addr[0] & GENMASK(2, 0);
+-		hdr->pci_target_id = dest_addr[1] << 8 | dest_addr[2];
+-		pr_debug("%s dst route %d addr %d\n", __func__, hdr->route_type, hdr->pci_target_id);
+-	}
+-
+-	if (saddr) {
+-		pr_debug("%s src addr %d\n", __func__, *(u16 *)saddr);
+-		hdr->pci_req_id = *(u16 *)saddr;
+-	}
+-
+-	return 0;
+-}
+-
+ static const struct net_device_ops mctp_pcie_vdm_net_ops = {
+ 	.ndo_start_xmit = mctp_pcie_vdm_start_xmit,
+ 	.ndo_uninit = mctp_pcie_vdm_uninit,
+@@ -236,136 +247,129 @@ static void mctp_pcie_vdm_net_setup(struct net_device *ndev)
+ 	ndev->min_mtu = MCTP_PCIE_VDM_MIN_MTU;
+ 	ndev->max_mtu = MCTP_PCIE_VDM_MAX_MTU;
+ 	ndev->tx_queue_len = MCTP_PCIE_VDM_NET_DEV_TX_QUEUE_LEN;
+-	ndev->addr_len = 3; //PCIe bdf is 2bytes + 1byte route type
++	ndev->addr_len = MCTP_PCIE_VDM_ADDR_LEN;
+ 	ndev->hard_header_len = sizeof(struct mctp_pcie_vdm_hdr);
+ 
+ 	ndev->netdev_ops = &mctp_pcie_vdm_net_ops;
+ 	ndev->header_ops = &mctp_pcie_vdm_net_hdr_ops;
+ }
+ 
+-static int mctp_pcie_vdm_add_net_dev(struct net_device **dev, const char *ifname)
+-{
+-	struct net_device *ndev = alloc_netdev(sizeof(struct mctp_pcie_vdm_dev),
+-					       ifname ? ifname : "mctppci%d",
+-					       NET_NAME_UNKNOWN,
+-					       mctp_pcie_vdm_net_setup);
+-
+-	if (!ndev) {
+-		pr_err("%s: failed to allocate net device\n", __func__);
+-		return -ENOMEM;
+-	}
+-	dev_net_set(ndev, current->nsproxy->net_ns);
+-
+-	*dev = ndev;
+-	int rc;
+-
+-	rc = mctp_register_netdev(ndev, NULL, MCTP_PHYS_BINDING_PCIE_VDM);
+-	if (rc) {
+-		pr_err("%s: failed to register net device\n", __func__);
+-		free_netdev(ndev);
+-		return rc;
+-	}
+-	return rc;
+-}
+-
+ void mctp_pcie_vdm_receive_packet(struct net_device *ndev)
+ {
+-	struct mctp_pcie_vdm_dev *vdm_dev;
+-	u8 *packet;
++	struct mctp_pcie_vdm_dev *vdm_dev = netdev_priv(ndev);
++	struct net_device_stats *stats = &ndev->stats;
+ 
+-	vdm_dev = netdev_priv(ndev);
+-	packet = vdm_dev->callback_ops->recv_packet(vdm_dev->dev);
+-
+-	while (!IS_ERR(packet)) {
+-		MCTP_PCIE_SWAP_LITTLE_ENDIAN((u32 *)packet,
+-					     sizeof(struct mctp_pcie_vdm_hdr) / sizeof(u32));
+-		struct mctp_pcie_vdm_hdr *vdm_hdr = (struct mctp_pcie_vdm_hdr *)packet;
++	for (;;) {
++		struct mctp_pcie_vdm_hdr *hdr;
+ 		struct mctp_skb_cb *cb;
+-		struct net_device_stats *stats;
+ 		struct sk_buff *skb;
+-		u16 len;
+-		int net_status;
++		unsigned int len;
++		u8 *packet;
+ 
+-		stats = &ndev->stats;
+-		len = vdm_hdr->length * sizeof(u32) -
+-				vdm_hdr->tag_pad_len;
+-		len += (MCTP_PCIE_VDM_HDR_SIZE - sizeof(struct mctp_pcie_vdm_hdr));
+-		skb = netdev_alloc_skb(ndev, len);
+-		pr_debug("%s: received packet size: %d\n", __func__,
+-			 len);
++		packet = vdm_dev->callback_ops->recv_packet(vdm_dev->dev);
++		if (IS_ERR_OR_NULL(packet))
++			return;
++
++		hdr = (struct mctp_pcie_vdm_hdr *)packet;
++		mctp_pcie_vdm_hdr_from_wire(hdr);
++
++		len = hdr->length * sizeof(u32);
++		/* the MCTP header sits in the fourth header dword */
++		if (len >= hdr->tag_pad_len)
++			len += MCTP_PCIE_VDM_HDR_SIZE - sizeof(*hdr) -
++			       hdr->tag_pad_len;
++
++		if (len < sizeof(struct mctp_hdr) ||
++		    len > MCTP_PCIE_VDM_MAX_MTU) {
++			netdev_dbg(ndev, "invalid packet length %u\n", len);
++			stats->rx_length_errors++;
++			goto free;
++		}
+ 
++		skb = netdev_alloc_skb(ndev, len);
+ 		if (!skb) {
+-			stats->rx_errors++;
+-			pr_err("%s: failed to alloc skb\n", __func__);
+-			continue;
++			stats->rx_dropped++;
++			goto free;
+ 		}
+ 
++		/* coverity[tainted_scalar : len is bounded to MCTP_PCIE_VDM_MAX_MTU above] */
++		print_hex_dump_debug("mctp-vdm rx: ", DUMP_PREFIX_OFFSET, 16, 1,
++				packet, sizeof(*hdr) + len, false);
++
+ 		skb->protocol = htons(ETH_P_MCTP);
+-		/* put data into tail sk buff */
+-		skb_put_data(skb, &packet[sizeof(struct mctp_pcie_vdm_hdr)], len);
+-		mctp_pcie_vdm_display_skb_buff_data(skb);
++		/* coverity[tainted_scalar : len is bounded to MCTP_PCIE_VDM_MAX_MTU above] */
++		skb_put_data(skb, packet + sizeof(*hdr), len);
+ 
+ 		cb = __mctp_cb(skb);
+-		cb->halen = 3; // route type | bdf address
+-		cb->haddr[0] = vdm_hdr->route_type & GENMASK(2, 0);
+-		cb->haddr[1] = vdm_hdr->pci_req_id >> 8;
+-		cb->haddr[2] = vdm_hdr->pci_req_id & 0xFF;
+-		net_status = netif_rx(skb);
+-		if (net_status == NET_RX_SUCCESS) {
++		cb->halen = MCTP_PCIE_VDM_ADDR_LEN;
++		/* a reply echoing this address must not reuse the request's routing;
++		 * DSP0238 mandates a per-message routing, inferred on transmit
++		 */
++		cb->haddr[0] = MCTP_PCIE_VDM_ROUTE_AUTO;
++		cb->haddr[1] = hdr->pci_req_id >> 8;
++		cb->haddr[2] = hdr->pci_req_id & 0xff;
++
++		vdm_dev->callback_ops->free_packet(packet);
++
++		if (netif_rx(skb) == NET_RX_SUCCESS) {
+ 			stats->rx_packets++;
+ 			stats->rx_bytes += len;
+ 		} else {
+ 			stats->rx_dropped++;
+ 		}
+-
++		continue;
++free:
+ 		vdm_dev->callback_ops->free_packet(packet);
+-		packet = vdm_dev->callback_ops->recv_packet(vdm_dev->dev);
+ 	}
+ }
++EXPORT_SYMBOL_GPL(mctp_pcie_vdm_receive_packet);
+ 
+ struct net_device *mctp_pcie_vdm_add_dev(struct device *dev,
+-					 const struct mctp_pcie_vdm_ops *ops,
+-					 const char *ifname)
++					 const struct mctp_pcie_vdm_ops *ops)
+ {
+-	struct net_device *ndev;
+ 	struct mctp_pcie_vdm_dev *vdm_dev;
++	struct net_device *ndev;
+ 	int rc;
+ 
+-	rc = mctp_pcie_vdm_add_net_dev(&ndev, ifname);
+-	if (rc) {
+-		pr_err("%s: failed to add net device\n", __func__);
+-		return ERR_PTR(rc);
+-	}
++	BUILD_BUG_ON(sizeof(struct mctp_pcie_vdm_hdr) !=
++		     MCTP_PCIE_VDM_HDR_SIZE - sizeof(struct mctp_hdr));
++
++	if (!ops || !ops->send_packet || !ops->recv_packet ||
++	    !ops->free_packet || !ops->uninit)
++		return ERR_PTR(-EINVAL);
++
++	ndev = alloc_netdev(sizeof(*vdm_dev), "mctppci%d", NET_NAME_ENUM,
++			    mctp_pcie_vdm_net_setup);
++	if (!ndev)
++		return ERR_PTR(-ENOMEM);
++
++	dev_net_set(ndev, current->nsproxy->net_ns);
+ 
+ 	vdm_dev = netdev_priv(ndev);
+ 	vdm_dev->dev = dev;
+ 	vdm_dev->callback_ops = ops;
+ 
++	rc = mctp_register_netdev(ndev, NULL);
++	if (rc) {
++		dev_warn(dev, "netdev register failed: %d\n", rc);
++		free_netdev(ndev);
++		return ERR_PTR(rc);
++	}
++
+ 	return ndev;
+ }
+ EXPORT_SYMBOL_GPL(mctp_pcie_vdm_add_dev);
+ 
+-void mctp_pcie_vdm_remove_dev(struct net_device *vdm_dev)
++void mctp_pcie_vdm_remove_dev(struct net_device *ndev)
+ {
+-	pr_debug("%s: removing vdm_dev %s\n", __func__, vdm_dev->name);
++	if (!ndev)
++		return;
+ 
+-	if (vdm_dev) {
+-		mctp_unregister_netdev(vdm_dev);
+-		free_netdev(vdm_dev);
+-	}
++	/* unregister calls through to ndo_uninit -> ops->uninit() */
++	mctp_unregister_netdev(ndev);
++	free_netdev(ndev);
+ }
+ EXPORT_SYMBOL_GPL(mctp_pcie_vdm_remove_dev);
+ 
+-void mctp_pcie_vdm_set_carrier(struct net_device *ndev, bool up)
+-{
+-	if (!ndev) {
+-		pr_debug("%s: ndev is NULL\n", __func__);
+-		return;
+-	}
+-
+-	if (up)
+-		netif_carrier_on(ndev);
+-	else
+-		netif_carrier_off(ndev);
+-}
+-EXPORT_SYMBOL_GPL(mctp_pcie_vdm_set_carrier);
++MODULE_DESCRIPTION("MCTP PCIe VDM transport");
++MODULE_LICENSE("GPL v2");
+diff --git a/include/linux/mctp-pcie-vdm.h b/include/linux/mctp-pcie-vdm.h
+index 54d0ad7..c70769d 100644
+--- a/include/linux/mctp-pcie-vdm.h
++++ b/include/linux/mctp-pcie-vdm.h
+@@ -1,25 +1,34 @@
+ /* SPDX-License-Identifier: GPL-2.0 */
+ /*
+- * mctp-pcie-vdm.h - MCTP-over-PCIe-VDM (DMTF DSP0238) transport binding Interface
+- * for PCIe VDM devices to register and implement.
+- *
++ * mctp-pcie-vdm.h - MCTP-over-PCIe-VDM (DMTF DSP0238) transport binding
++ * interface for PCIe VDM devices to register and implement.
+  */
+ 
+ #ifndef __LINUX_MCTP_PCIE_VDM_H
+ #define __LINUX_MCTP_PCIE_VDM_H
+ 
+ #include <linux/device.h>
+-#include <linux/if.h>
+-#include <linux/notifier.h>
++#include <linux/netdevice.h>
++#include <linux/types.h>
+ 
+-#if IS_ENABLED(CONFIG_MCTP_TRANSPORT_PCIE_VDM)
++/* route type byte followed by the two byte PCIe requester/target id */
++#define MCTP_PCIE_VDM_ADDR_LEN 3
++
++/* PCIe reserved routing value, used in a link layer address to ask the
++ * transport to pick the routing itself
++ */
++#define MCTP_PCIE_VDM_ROUTE_AUTO 1
+ 
+ /**
+- * @send_packet: referenced to send packets with PCIe VDM header packed.
+- * @recv_packet: referenced multiple times until no RX packet to be handled.
+- *               received pointer shall start from the PCIe VDM header.
+- * @free_packet: referenced when the packet is processed and okay to be freed.
+- * @uninit: uninitialize the device.
++ * struct mctp_pcie_vdm_ops - hardware operations for a PCIe VDM device
++ * @send_packet: send one packet, @data starts at the PCIe VDM header and @len
++ *               is the full dword aligned packet length. May be called from
++ *               softirq context.
++ * @recv_packet: return the next received packet, starting at the PCIe VDM
++ *               header. Must return an ERR_PTR when no packet is pending,
++ *               never NULL.
++ * @free_packet: release a packet previously returned by @recv_packet.
++ * @uninit: called when the net device is being unregistered.
+  */
+ struct mctp_pcie_vdm_ops {
+ 	int (*send_packet)(struct device *dev, u8 *data, size_t len);
+@@ -29,11 +38,8 @@ struct mctp_pcie_vdm_ops {
+ };
+ 
+ struct net_device *mctp_pcie_vdm_add_dev(struct device *dev,
+-					 const struct mctp_pcie_vdm_ops *ops,
+-					 const char *ifname);
+-void mctp_pcie_vdm_receive_packet(struct net_device *ndev);
++					 const struct mctp_pcie_vdm_ops *ops);
+ void mctp_pcie_vdm_remove_dev(struct net_device *ndev);
+-void mctp_pcie_vdm_set_carrier(struct net_device *ndev, bool up);
++void mctp_pcie_vdm_receive_packet(struct net_device *ndev);
+ 
+-#endif	/* CONFIG_MCTP_TRANSPORT_PCIE_VDM */
+-#endif	/* __LINUX_MCTP_PCIE_VDM_H */
++#endif /* __LINUX_MCTP_PCIE_VDM_H */
+diff --git a/include/linux/nupcie.h b/include/linux/nupcie.h
+new file mode 100644
+index 000000000000..af249588f342
+--- /dev/null
++++ b/include/linux/nupcie.h
+@@ -0,0 +1,127 @@
++/* SPDX-License-Identifier: Apache-2.0 OR GPL-2.0-or-later */
++/* Copyright (c) 2020 Nuvoton Technology Corporation */
++
++/* This is a private header file defining binding structure for PCIe binding */
++
++#ifndef _NUPCIE_H
++#define _NUPCIE_H
++
++#ifdef CONFIG_NPCM_VDM
++#include "../../drivers/misc/npcm-vdm/vdm_module.h"
++#endif
++
++#define MCTP_NUPCIE_BINDING_DEFAULT_BUFFER 1024
++
++#define NUPCIE_PACKET_SIZE(x) (MCTP_PCIE_VDM_HDR_SIZE + x)
++
++/* driver device file */
++#define NU_DRV_FILE "/dev/vdm"
++
++struct mctp_pcie_hdr {
++	uint8_t fmt_type;
++	uint8_t mbz;
++	uint16_t mbz_attr_length;
++	uint16_t requester;
++	uint8_t tag;
++	uint8_t code;
++	uint16_t target;
++	uint16_t vendor;
++} __attribute__((packed));
++
++/*
++ * MCTP PCIe template values
++ * The following non-zero values are defined by DSP0238 DMTF Spec as constants:
++ * .fmt_type:
++ * ----------
++ * [4:0]: Type[4:3] = 10b to indicate a message.
++ * [6:5]: Fmt = 11b to indicate 4 dword header with data.
++ * ----------
++ * .mbz_attr_length:
++ * [5:4]: Attr[1:0] = 01b for all MCTP over PCIe VDM
++ * ----------
++ * .code
++ * ----------
++ * [7:0]: Message Code = 0111_1111b to indicate a Type 1 VDM
++ * ----------
++ * .vendor
++ * ----------
++ * byte2[7:0]: Vendor ID MSB = 0x1a - DMTF VDMs
++ * byte3[7:0]: Vendor ID LSB = 0xb4 - DMTF VDMs
++ *
++ * See more details in Table 1 of DSP0238 DMTF Spec.
++ */
++#define be16toh(x)  be16_to_cpu(x)
++#define htobe16(x)  cpu_to_be16(x)
++
++#define MSG_4DW_HDR 0x70
++#define MCTP_PCIE_VDM_ATTR 0x0010
++#define MSG_CODE_VDM_TYPE_1 0x7f
++#define VENDOR_ID_DMTF_VDM 0xb41a
++
++#define PCIE_HDR_ROUTING_SHIFT 0
++#define PCIE_HDR_ROUTING_MASK 0x7
++
++#define PCIE_GET_ROUTING(x)                                                    \
++	((x->fmt_type >> PCIE_HDR_ROUTING_SHIFT) & PCIE_HDR_ROUTING_MASK)
++#define PCIE_SET_ROUTING(x, val)                                               \
++	(x->fmt_type |=                                                        \
++	 ((val & PCIE_HDR_ROUTING_MASK) << PCIE_HDR_ROUTING_SHIFT))
++
++#define PCIE_HDR_DATA_LEN_SHIFT 0
++#define PCIE_HDR_DATA_LEN_MASK 0xff03
++
++#define PCIE_GET_DATA_LEN(x)                                                   \
++	be16toh(((x->mbz_attr_length >> PCIE_HDR_DATA_LEN_SHIFT) &             \
++		 PCIE_HDR_DATA_LEN_MASK))
++
++#define PCIE_SET_DATA_LEN(x, val)                                              \
++	(x->mbz_attr_length |=                                                 \
++	 ((htobe16(val) & PCIE_HDR_DATA_LEN_MASK) << PCIE_HDR_DATA_LEN_SHIFT))
++
++#define PCIE_GET_REQ_ID(x) (be16toh(x->requester))
++#define PCIE_SET_REQ_ID(x, val) (x->requester |= (htobe16(val)))
++
++#define PCIE_HDR_PAD_LEN_SHIFT 4
++#define PCIE_HDR_PAD_LEN_MASK 0x3
++#define PCIE_GET_PAD_LEN(x)                                                    \
++	((x->tag >> PCIE_HDR_PAD_LEN_SHIFT) & PCIE_HDR_PAD_LEN_MASK)
++#define PCIE_SET_PAD_LEN(x, val)                                               \
++	(x->tag |= ((val & PCIE_HDR_PAD_LEN_MASK) << PCIE_HDR_PAD_LEN_SHIFT))
++
++#define PCIE_GET_TARGET_ID(x) (be16toh(x->target))
++#define PCIE_SET_TARGET_ID(x, val) (x->target |= (htobe16(val)))
++
++#define ALIGN_MASK(x, mask) (((x) + (mask)) & ~(mask))
++#define ALIGN(x, a) ALIGN_MASK(x, (a)-1)
++/* All PCIe packets are dword aligned */
++#define PCIE_PKT_ALIGN(x) ALIGN(x, sizeof(uint32_t))
++
++#define PCIE_HDR_SIZE_DW (sizeof(struct mctp_pcie_hdr) / sizeof(uint32_t))
++#define MCTP_HDR_SIZE_DW (sizeof(struct mctp_hdr) / sizeof(uint32_t))
++#define PCIE_VDM_HDR_SIZE_DW (PCIE_HDR_SIZE_DW + MCTP_HDR_SIZE_DW)
++
++#define PCIE_HDR_SIZE sizeof(struct mctp_pcie_hdr)
++#define MCTP_HDR_SIZE sizeof(struct mctp_hdr)
++#define PCIE_VDM_HDR_SIZE PCIE_HDR_SIZE + MCTP_HDR_SIZE
++
++/*
++ * Routing types
++ */
++enum mctp_nupcie_msg_routing {
++	PCIE_ROUTE_TO_RC = 0,
++	PCIE_RESERVED = 1,
++	PCIE_ROUTE_BY_ID = 2,
++	PCIE_BROADCAST_FROM_RC = 3
++};
++
++/*
++ * Extended data for transport layer control
++ */
++struct mctp_nupcie_pkt_private {
++	enum mctp_nupcie_msg_routing routing;
++	/* source (rx)/target (tx) endpoint bdf */
++	uint16_t remote_id;
++	uint16_t own_id;
++} __attribute__((__packed__));
++
++#endif /* _NUPCIE_H */
+diff --git a/net/mctp/route.c b/net/mctp/route.c
+index 1af5cb5f14ba..4c0a737f4d6a 100644
+--- a/net/mctp/route.c
++++ b/net/mctp/route.c
+@@ -162,8 +162,10 @@ void mctp_key_unref(struct mctp_sk_key *key)
+ 	/* even though no refs exist here, the lock allows us to stay
+ 	 * consistent with the locking requirement of mctp_dev_release_key
+ 	 */
++	/* coverity[var_deref_model : key is valid here, refcount just hit zero] */
+ 	spin_lock_irqsave(&key->lock, flags);
+ 	mctp_dev_release_key(key->dev, key);
++	/* coverity[double_unlock : lock is acquired above within this function] */
+ 	spin_unlock_irqrestore(&key->lock, flags);
+ 
+ 	sock_put(key->sk);
+@@ -239,12 +241,14 @@ __releases(&key->lock)
+ 		if (!hlist_unhashed(&key->hlist)) {
+ 			hlist_del_init(&key->hlist);
+ 			hlist_del_init(&key->sklist);
++			/* coverity[double_unlock : mctp_key_unref only unlocks after refcount hits zero] */
+ 			mctp_key_unref(key);
+ 		}
+ 		spin_unlock_irqrestore(&net->mctp.keys_lock, flags);
+ 	}
+ 
+ 	/* and one for the local reference */
++	/* coverity[double_unlock : mctp_key_unref only unlocks after refcount hits zero] */
+ 	mctp_key_unref(key);
+ 
+ 	kfree_skb(skb);
+@@ -483,9 +487,11 @@ static int mctp_route_input(struct mctp_route *route, struct sk_buff *skb)
+ 	rcu_read_unlock();
+ 	if (key) {
+ 		spin_unlock_irqrestore(&key->lock, f);
++		/* coverity[double_unlock : mctp_key_unref only unlocks after refcount hits zero] */
+ 		mctp_key_unref(key);
+ 	}
+ 	if (any_key)
++		/* coverity[double_unlock : mctp_key_unref only unlocks after refcount hits zero] */
+ 		mctp_key_unref(any_key);
+ out:
+ 	if (rc)
+@@ -847,7 +853,11 @@ static int mctp_do_fragment_route(struct mctp_route *rt, struct sk_buff *skb,
+ 		hdr2->flags_seq_tag |= seq << MCTP_HDR_SEQ_SHIFT;
+ 
+ 		/* copy message payload */
+-		skb_copy_bits(skb, pos, skb_transport_header(skb2), size);
++		rc = skb_copy_bits(skb, pos, skb_transport_header(skb2), size);
++		if (rc) {
++			kfree_skb(skb2);
++			break;
++		}
+ 
+ 		/* we need to copy the extensions, for MCTP flow data */
+ 		skb_ext_copy(skb2, skb);
+@@ -1152,8 +1162,11 @@ static int mctp_pkttype_receive(struct sk_buff *skb, struct net_device *dev,
+ 
+ 	rt = mctp_route_lookup(net, cb->net, mh->dest);
+ 
+-	/* NULL EID, but addressed to our physical address */
+-	if (!rt && mh->dest == MCTP_ADDR_NULL && skb->pkt_type == PACKET_HOST)
++	/* NULL EID or broadcast, but addressed to our physical address:
++	 * deliver to the local route so discovery reaches userspace
++	 */
++	if (!rt && skb->pkt_type == PACKET_HOST &&
++	    (mh->dest == MCTP_ADDR_NULL || mctp_address_broadcast(mh->dest)))
+ 		rt = mctp_route_lookup_null(net, dev);
+ 
+ 	if (!rt)
+-- 
+2.55.0.windows.4
+

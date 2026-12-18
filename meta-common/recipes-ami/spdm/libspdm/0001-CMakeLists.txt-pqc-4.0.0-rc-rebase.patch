@@ -1,0 +1,117 @@
+From: AMI PQC Migration <spdm@ami.com>
+Subject: [PATCH 1/5] CMakeLists.txt: add OPENBMC_GCC toolchain and static-archive packaging
+
+Re-add the OPENBMC_GCC cross-toolchain branch (compiler/linker selection,
+warning suppressions, FIPS_MODE handling) that AMI's Yocto build relies on,
+and append an AMI-specific install tail that packages libspdm as a single
+self-contained static archive (libspdm.a) consumed via pkg-config, since
+BUILD_LINUX_SHARED_LIB (upstream's native shared-library path) is not
+enabled for this build.
+
+Rebased for libspdm 4.0.0-rc (commit 8a92317f), which introduces official
+SPDM 1.4 PQC algorithm negotiation (pqc_asym_algo/kem_alg) and restructures
+os_stub/openssllib to build OpenSSL via ExternalProject_Add as an IMPORTED
+static library instead of compiling it inline; see 0002 for how this
+affects SPDM_OBJECTS aggregation.
+
+Upstream-Status: Inappropriate [AMI specific change]
+
+---
+diff --git a/CMakeLists.txt b/CMakeLists.txt
+index 0b430b8b..8ff0f585 100644
+--- a/CMakeLists.txt
++++ b/CMakeLists.txt
+@@ -166,6 +166,8 @@ if(CMAKE_SYSTEM_NAME MATCHES "Linux")
+         message("TOOLCHAIN = LOONGARCH64_GNU")
+     elseif(TOOLCHAIN STREQUAL "NIOS2_GCC")
+         message("TOOLCHAIN = NIOS2_GCC")
++    elseif(TOOLCHAIN STREQUAL "OPENBMC_GCC")
++        message("TOOLCHAIN = OPENBMC_GCC")
+     elseif(TOOLCHAIN STREQUAL "NONE")
+         message("TOOLCHAIN = NONE")
+     else()
+@@ -662,6 +664,40 @@ if(CMAKE_SYSTEM_NAME MATCHES "Linux")
+         set(CMAKE_EXE_LINKER_FLAGS "")
+ 
+         set(CMAKE_C_LINK_EXECUTABLE "")
++    elseif(TOOLCHAIN STREQUAL "OPENBMC_GCC")
++        set(CMAKE_C_COMPILER arm-openbmc-linux-gnueabi-gcc)
++        set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -std=c99 -g  -fno-strict-aliasing -Wall -Werror -Wno-array-bounds -ffunction-sections -fdata-sections -fno-common -Wno-address -fPIC -fno-asynchronous-unwind-tables -Wno-maybe-uninitialized -Wno-uninitialized  -Wno-builtin-declaration-mismatch -Wno-nonnull-compare")
++        if(NOT CMAKE_BUILD_TYPE STREQUAL "Release")
++            add_compile_options(-g)
++            set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} -Wno-error=cpp")
++        endif()
++        if(GCOV STREQUAL "ON")
++            set(CMAKE_C_FLAGS "${CMAKE_C_FLAGS} --coverage -fprofile-arcs -ftest-coverage")
++        endif()
++        set(MBEDTLS_FLAGS "")
++        set(OPENSSL_FLAGS -include base.h -Wno-error=maybe-uninitialized -Wno-error=format -Wno-format -Wno-format-security -Wno-error=unused-but-set-variable -Wno-cast-qual)
++        set(CMOCKA_FLAGS -std=gnu99 -Wpedantic -Wall -Wshadow -Wmissing-prototypes -Wcast-align -Werror=address -Wstrict-prototypes -Werror=strict-prototypes -Wwrite-strings -Werror=write-strings -Werror-implicit-function-declaration -Wpointer-arith -Werror=pointer-arith -Wdeclaration-after-statement -Werror=declaration-after-statement -Wreturn-type -Werror=return-type -Wuninitialized -Werror=uninitialized -Werror=strict-overflow -Wstrict-overflow=2 -Wno-format-zero-length -Wmissing-field-initializers -Wformat-security -Werror=format-security -fno-common -Wformat -fno-common -fstack-protector-strong -Wno-cast-qual)
++        set(CMAKE_AR arm-openbmc-linux-gnueabi-gcc-ar)
++        if(NOT CMAKE_C_COMPILER_VERSION VERSION_GREATER_EQUAL 9.3)
++            set(CMAKE_C_ARCHIVE_FINISH true)
++        endif()
++
++        set(CMAKE_LINKER arm-openbmc-linux-gnueabi-gcc)
++        set(CMAKE_EXE_LINKER_FLAGS "$ENV{LDFLAGS} ${OBMCGCCOPTION} -flto -Wno-error -no-pie" )
++        if(GCOV STREQUAL "ON")
++            set(CMAKE_EXE_LINKER_FLAGS "${CMAKE_EXE_LINKER_FLAGS}   --coverage -lgcov -fprofile-arcs -ftest-coverage")
++        endif()
++        if(ENABLE_BINARY_BUILD STREQUAL "1")
++            set(CMAKE_C_LINK_EXECUTABLE "<CMAKE_LINKER> <LINK_FLAGS> <OBJECTS> -o <TARGET> -Wl,--start-group <LINK_LIBRARIES> -lpthread -ldl -Wl,--end-group")
++        else()
++            set(CMAKE_C_LINK_EXECUTABLE "<CMAKE_LINKER> <LINK_FLAGS> <OBJECTS> -o <TARGET> -Wl,--start-group <LINK_LIBRARIES> -Wl,--end-group")
++        endif()
++        if(FIPS_MODE STREQUAL "1")
++            message("FIPS Enabled!!.")
++            add_definitions(-DLIBSPDM_FIPS_MODE=1)
++        else()
++            message("FIPS Disabled.")
++        endif()
+     endif()
+ 
+     if(NOT TOOLCHAIN STREQUAL "NIOS2_GCC")
+@@ -1151,6 +1187,43 @@ else()
+     endif()
+ endif()
+ 
++# AMI: package libspdm as a single self-contained static archive for
++# firmware images that link it via pkg-config instead of using upstream's
++# BUILD_LINUX_SHARED_LIB=ON shared-library path.
++install(FILES ${CMAKE_CURRENT_BINARY_DIR}/lib/libspdm.a DESTINATION /usr/lib)
++install(DIRECTORY include DESTINATION /usr/include/libspdm)
++install(DIRECTORY os_stub/include DESTINATION /usr/include/libspdm/os_stub)
++install(FILES os_stub/spdm_device_secret_lib_sample/raw_data_key.h DESTINATION /usr/include/libspdm/os_stub)
++add_library(spdm STATIC ${SPDM_OBJECTS})
++
++# Propagate every libspdm configuration macro (-DLIBSPDM_*) from CMAKE_C_FLAGS
++# to consumers via pkg-config, so that ot-spdmapplib/ot-spdmd (which do not
++# rebuild libspdm's headers themselves) observe the exact same PQC feature
++# set (LIBSPDM_ML_DSA_*_SUPPORT, LIBSPDM_SLH_DSA_*_SUPPORT,
++# LIBSPDM_ML_KEM_*_SUPPORT, etc.) that this libspdm binary was built with.
++string(REGEX MATCHALL "-DLIBSPDM_[A-Za-z0-9_]+(=[^ \t]+)?" LIBSPDM_CONFIG_FLAGS "${CMAKE_C_FLAGS}")
++string(REPLACE ";" " " LIBSPDM_CONFIG_CFLAGS "${LIBSPDM_CONFIG_FLAGS}")
++
++if(CRYPTO STREQUAL "openssl")
++    # os_stub/openssllib now builds OpenSSL via a CMake ExternalProject and
++    # imports the result as a prebuilt static archive (needed for the
++    # vendored OpenSSL's native FIPS 203/204/205 ML-KEM/ML-DSA/SLH-DSA PQC
++    # support). Because it is an IMPORTED target, its object files are not
++    # visible to CMake's $<TARGET_OBJECTS:...> generator expression and can
++    # no longer be folded into ${SPDM_OBJECTS} the way our other in-tree
++    # sub-libraries are. Install its built archive alongside libspdm.a and
++    # reference it explicitly from libspdm.pc, so the SPDM stack always
++    # links our vendored, PQC-capable OpenSSL rather than depending on
++    # whatever (possibly non-PQC) OpenSSL the platform's system "openssl"
++    # recipe happens to provide.
++    get_target_property(LIBSPDM_VENDORED_OPENSSL_ARCHIVE openssllib IMPORTED_LOCATION)
++    install(FILES ${LIBSPDM_VENDORED_OPENSSL_ARCHIVE} DESTINATION /usr/lib RENAME libspdm_crypto_pqc.a)
++    set(CRYPTO_DEPS "-lspdm_crypto_pqc")
++endif()
++
++INSTALL(FILES ${CMAKE_CURRENT_BINARY_DIR}/lib/pkgconfig/libspdm.pc DESTINATION /usr/lib/pkgconfig)
++CONFIGURE_FILE(libspdm.pc.in lib/pkgconfig/libspdm.pc @ONLY)
++
+ # Applies C99, LIBSPDM_WARNING_OPTIONS and LIBSPDM_CONFIG_DEFINITIONS to the targets in a directory
+ # and its subdirectories, except the third-party code, which keeps its own settings. A target that
+ # sets its own C_STANDARD or C_EXTENSIONS keeps them. The warning options go first, so that a

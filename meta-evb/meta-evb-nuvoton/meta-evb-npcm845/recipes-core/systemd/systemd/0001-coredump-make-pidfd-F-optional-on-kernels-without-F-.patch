@@ -1,0 +1,72 @@
+From bf63650f0576c441a649f8cf4f2c038270ceedd1 Mon Sep 17 00:00:00 2001
+From: OpenBMC Platform <ramsankarr@ami.com>
+Date: Thu, 6 Aug 2026 06:57:28 +0000
+Subject: [PATCH] coredump: make pidfd (%F) optional on kernels without %F
+ support
+
+The kernel on this platform (6.6.x) does not implement the %F core_pattern
+specifier (pidfd), added in Linux v6.16. systemd-coredump already tolerates
+an empty %F argument in gather_pid_metadata_from_argv() (isempty -> continue),
+but context_parse_iovw() still treated all _META_ARGV_MAX fields as mandatory:
+the assert(iovw->count >= _META_ARGV_MAX) aborted, and the required-field loop
+rejected the missing COREDUMP_BY_PIDFD. As a result every crash aborted
+systemd-coredump, no core was stored, and obmc-dump-monitor never created a
+BMC dump.
+
+Make META_ARGV_PIDFD optional in those two checks, and guard the
+container-forward loop against the now-optional field. The pidref is still
+derived from %P via pidref_set_pid(). %F is left in core_pattern so the
+pidfd path is used automatically once the kernel supports it.
+
+Upstream-Status: Inappropriate [AMI specific change]
+Signed-off-by: ramsankar <ramsankarr@ami.com>
+---
+ src/coredump/coredump.c | 13 +++++++++----
+ 1 file changed, 9 insertions(+), 4 deletions(-)
+
+diff --git a/src/coredump/coredump.c b/src/coredump/coredump.c
+index 6970a6a898..6a2966ca16 100644
+--- a/src/coredump/coredump.c
++++ b/src/coredump/coredump.c
+@@ -1020,7 +1020,7 @@ static int context_parse_iovw(Context *context, struct iovec_wrapper *iovw) {
+
+         assert(context);
+         assert(iovw);
+-        assert(iovw->count >= _META_ARGV_MAX);
++        assert(iovw->count >= _META_ARGV_MAX - 1); /* %F pidfd is optional on kernels < v6.16 */
+
+         /* Converts the data in the iovec array iovw into separate fields. Fills in context->meta[] (for
+          * which no memory is allocated, it just contains direct pointers into the iovec array memory). */
+@@ -1047,7 +1047,7 @@ static int context_parse_iovw(Context *context, struct iovec_wrapper *iovw) {
+
+         /* The basic fields from argv[] should always be there, refuse early if not */
+         for (int i = 0; i < _META_ARGV_MAX; i++)
+-                if (!context->meta[i])
++                if (i != META_ARGV_PIDFD && !context->meta[i])
+                         return log_error_errno(SYNTHETIC_ERRNO(EINVAL), "A required (%s) has not been sent, aborting.", meta_field_names[i]);
+
+         pid_t parsed_pid;
+@@ -1218,9 +1218,10 @@ static int process_socket(int fd) {
+         if (r < 0)
+                 return r;
+
+-        /* Make sure we received at least all fields we need. */
++        /* Make sure we received at least all fields we need. META_ARGV_PIDFD is optional
++         * (absent on kernels without %F support); the pidref is supplied via the socket fd sentinel. */
+         for (int i = 0; i < _META_MANDATORY_MAX; i++)
+-                if (!context.meta[i])
++                if (i != META_ARGV_PIDFD && !context.meta[i])
+                         return log_error_errno(SYNTHETIC_ERRNO(EINVAL), "A mandatory argument (%i) has not been sent, aborting.", i);
+
+         return submit_coredump(&context, &iovw, input_fd);
+@@ -1618,6 +1619,10 @@ static int forward_coredump_to_container(Context *context) {
+                         char buf[DECIMAL_STR_MAX(pid_t)];
+                         const char *t = context->meta[i];
+
++                        /* META_ARGV_PIDFD is optional and may be unset on kernels without %F support. */
++                        if (!t)
++                                continue;
++
+                         /* Patch some of the fields with the translated ucred data */
+                         switch (i) {
+

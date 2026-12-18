@@ -82,6 +82,8 @@ SRC_URI += "file://0004-Fix-I2C-Coverity-for-linux-onetree.patch \
             file://0004-Fix-common-kernel-I2C-patch-error-in-OT-AMD.patch \
             file://0005-Add-the-M-Hold-patch-and-I2C-Driver-change-from-INTEL.patch \
             file://0006-Fixed-the-bootup-issue.patch \
+            file://0008-i2c-mux-add-deselect-hold-unhold-api.patch \
+            file://0009-net-mctp-i2c-protect-bus-channel-for-tx-flow.patch \
             "
 
 SRC_CPLD_SPI = " file://cpld-spidev.cfg \

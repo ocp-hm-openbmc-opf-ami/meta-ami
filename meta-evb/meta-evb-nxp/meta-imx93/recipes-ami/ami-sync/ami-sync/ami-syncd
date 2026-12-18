@@ -1,0 +1,69 @@
+#!/bin/bash
+
+NVMP=/tmp/.rwfs
+INIT_OPTIONS=/run/initramfs/init-options
+
+sync_overlay_to_nv_storage() {
+    # Ensure the file responsible for monotonicity between boots is
+    # refreshed. Firmware updates are completed by assertion of the
+    # BMC reset input. This prevents timesyncd from gracefully
+    # updating this file.
+    touch /var/lib/systemd/timesync/clock
+    rsync -a --numeric-ids --inplace --partial --delete -x \
+    --exclude='**/var/volatile/tmp/**' --exclude='**/etc/ami-sync-enable**' --exclude='**/etc/sync-enable**' \
+    /run/initramfs/rw/ $NVMP/
+    sync $NVMP/cow
+}
+
+findmtd() {
+    m=$(grep -xl "$1" /sys/class/mtd/*/name)
+    m=${m%/name}
+    m=${m##*/}
+    echo "$m"
+}
+
+blkid_fs_type() {
+    blkid "$1" | sed -e 's/^.*TYPE="//' -e 's/".*$//'
+}
+
+probe_fs_type() {
+    fst=$(blkid_fs_type "$1")
+    echo "${fst:=jffs2}"
+}
+
+finalize_sync_and_remount_readonly() {
+    trap - SIGINT SIGTERM EXIT
+    sync_overlay_to_nv_storage
+    mount -o remount,ro $NVMP
+    exit 0
+}
+
+# The overlay is only in RAM when booted with these init options; otherwise
+# /run/initramfs/rw is the flash partition itself and nothing needs syncing.
+if ! grep -Eqx 'copy-base-filesystem-to-ram|copy-files-to-ram' $INIT_OPTIONS 2>/dev/null; then
+    echo "ami-sync: overlay is not in RAM, nothing to sync"
+    exit 0
+fi
+
+rwfs=$(findmtd rwfs)
+if [ -z "$rwfs" ]; then
+    echo "ami-sync: rwfs partition not found" >&2
+    exit 1
+fi
+rwdev=/dev/mtdblock${rwfs#mtd}
+
+mkdir -p $NVMP
+if mountpoint -q $NVMP; then
+    mount -o remount,rw $NVMP
+elif ! mount "$rwdev" $NVMP -t "$(probe_fs_type "$rwdev")" -o rw; then
+    echo "ami-sync: unable to mount $rwdev on $NVMP" >&2
+    exit 1
+fi
+
+trap finalize_sync_and_remount_readonly SIGINT SIGTERM EXIT
+
+# Run rsync periodically to sync the overlay to NV storage
+while true; do
+    sync_overlay_to_nv_storage
+    sleep 10
+done

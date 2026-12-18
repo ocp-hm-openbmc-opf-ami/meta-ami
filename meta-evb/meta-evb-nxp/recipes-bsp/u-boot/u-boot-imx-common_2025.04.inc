@@ -7,12 +7,14 @@ UBOOT_SRC ?= "git://github.com/nxp-imx/uboot-imx.git;protocol=https"
 SRC_URI = "${UBOOT_SRC};branch=${SRCBRANCH}"
 SRCBRANCH = "lf_v2025.04"
 LOCALVERSION ?= "-${SRCBRANCH}"
-SRCREV = "4ddbad60eff308a5b356fb9ab8734ac382ddd692"
+SRCREV = "${AUTOREV}"
+#SRCREV = "de16f4f17221b2ff72b8cb18c28cd8a29f3c2710"
 
 DEPENDS += " \
     bc-native \
     bison-native \
     dtc-native \
+    efitools-native \
     flex-native \
     gnutls-native \
     xxd-native \

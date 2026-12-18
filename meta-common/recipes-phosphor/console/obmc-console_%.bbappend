@@ -40,3 +40,9 @@ else
     install -m 0644 ${UNPACKDIR}/single_sol_conf.ttyS2.conf ${D}/etc/obmc-console/server.ttyS2.conf
 fi
 }
+
+do_install:append:bhs-npcm-features() {
+    for i in ttyS1 ttyS2; do
+        install -m 0644 ${UNPACKDIR}/server.${i}.conf ${D}${sysconfdir}/${BPN}/server.${i}.conf
+    done
+}

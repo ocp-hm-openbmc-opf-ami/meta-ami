@@ -1,6 +1,10 @@
 #PACKAGECONFIG:append = " asd-cert"
 #PACKAGECONFIG[asd-cert] = "-Dconfig-asd=enabled,-Dconfig-asd=disabled"
-PACKAGECONFIG:append = " authority-cert"
+
+PACKAGECONFIG:append = "${@' authority-cert' if (d.getVar('AUTHORITY_CERT') or '').upper() != 'FALSE' else ''}"
+PACKAGECONFIG:append = "${@' bmcweb-cert' if (d.getVar('BMCWEBCERT') or '').upper() != 'FALSE' else ''}"
+PACKAGECONFIG:remove = "${@'authority-cert' if (d.getVar('AUTHORITY_CERT') or '').upper() == 'FALSE' else ''}"
+PACKAGECONFIG:remove = "${@'bmcweb-cert' if (d.getVar('BMCWEBCERT') or '').upper() == 'FALSE' else ''}"
 
 SRC_URI = "git://git.ami.com/core/ami-bmc/one-tree/core/phosphor-certificate-manager.git;branch=master;protocol=https;name=override;"
 SRCREV_FORMAT = "override"

@@ -21,6 +21,7 @@ SRC_URI += " \
            file://0015-Added-sel-delete-status-property.patch \
            file://0016-Make-HostMode-Mode-property-read-only.patch \
            file://0018-Settings-block-D-Bus-SetUSBPowerSaveMode-during-BIOS-BMC-comm.patch \
+           file://0019-Add-PLDM-logtype-to-InfoFlags-and-ErrorFlags.patch \
 "
 
 SRC_URI_evb_aspeed:append =  " \

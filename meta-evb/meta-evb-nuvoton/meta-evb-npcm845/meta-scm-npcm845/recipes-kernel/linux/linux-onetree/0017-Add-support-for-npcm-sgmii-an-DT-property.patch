@@ -1,0 +1,106 @@
+From 73bf9ba5ab69d80811730becc1ba45bd1ccd3601 Mon Sep 17 00:00:00 2001
+From: owenkuo <owenkuo@ami.com>
+Date: Wed, 15 Jul 2026 15:32:56 +0800
+Subject: [PATCH] Add support for npcm,sgmii-an DT property
+
+Upstream-Status: Inappropriate [Vendor/board specific change]
+
+---
+ .../ethernet/stmicro/stmmac/stmmac_platform.c | 44 ++++++++++++++++++-
+ include/linux/stmmac.h                        |  1 +
+ 2 files changed, 43 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/net/ethernet/stmicro/stmmac/stmmac_platform.c b/drivers/net/ethernet/stmicro/stmmac/stmmac_platform.c
+index 5a706cefbdd3..7fc31182b3a3 100644
+--- a/drivers/net/ethernet/stmicro/stmmac/stmmac_platform.c
++++ b/drivers/net/ethernet/stmicro/stmmac/stmmac_platform.c
+@@ -16,12 +16,14 @@
+ #include <linux/of.h>
+ #include <linux/of_net.h>
+ #include <linux/of_mdio.h>
++#include <linux/gpio/consumer.h>
+ 
+ #include "stmmac.h"
+ #include "stmmac_platform.h"
+ 
+ #define IND_AC_INDX	0x1FE
+ #define SR_MII_CTRL	0x003E0000
++#define SR_MII_CTRL1	0x003F0000
+ 
+ #ifdef CONFIG_OF
+ 
+@@ -646,10 +648,15 @@ stmmac_probe_config_dt(struct platform_device *pdev, u8 *mac)
+ 	}
+ 
+ 	if (of_device_is_compatible(np, "nuvoton,npcm-dwmac")) {
++		struct gpio_desc *gpio_evb_id[2];
++		u32 evb_id[2] = {0};
++		int sgmii_an;
++
+ 		base = devm_platform_ioremap_resource(pdev, 1);
+ 		if (IS_ERR(base)) {
+ 			dev_warn(&pdev->dev, "devm_platform_ioremap_resource failed\n");
+ 		}
++		sgmii_an = of_property_read_bool(np, "npcm,sgmii-an");
+ 		iowrite16((u16)(SR_MII_CTRL >> 9), base + IND_AC_INDX);
+ 		RegValue = ioread16(base + 0x2);
+ 		RegValue = ioread16(base + 0x0);
+@@ -657,8 +664,41 @@ stmmac_probe_config_dt(struct platform_device *pdev, u8 *mac)
+ 		iowrite16(RegValue, base + 0x0);
+ 		while (RegValue & BIT(15))
+ 			RegValue = ioread16(base + 0x0);
+-		RegValue &= ~(BIT(12));
+-		iowrite16(RegValue, base + 0x0);
++
++		if (!sgmii_an) {
++			/* Disable auto-negotiation */
++			RegValue &= ~(BIT(12));
++			iowrite16(RegValue, base + 0x0);
++		} else {
++			/* Change control to MII CTRL1 */
++			iowrite16((u16)(SR_MII_CTRL1 >> 9), base + IND_AC_INDX);
++
++			/* Set PCS_Mode to SGMII */
++			RegValue = ioread16(base + 0x2);
++			RegValue &= ~GENMASK(2, 1);
++			RegValue |= 0x04;
++			iowrite16(RegValue, base + 0x2);
++
++			/* Set auto speed change */
++			RegValue = ioread16(base + 0x0);
++			RegValue |= BIT(9);
++			iowrite16(RegValue, base + 0x0);
++		}
++
++		gpio_evb_id[0] = devm_gpiod_get_index(&pdev->dev, NULL, 0, GPIOD_IN);
++		gpio_evb_id[1] = devm_gpiod_get_index(&pdev->dev, NULL, 1, GPIOD_IN);
++		if (IS_ERR(gpio_evb_id[0]) || IS_ERR(gpio_evb_id[1]))
++			return plat;
++
++		gpiod_direction_input(gpio_evb_id[0]);
++		gpiod_direction_input(gpio_evb_id[1]);
++		evb_id[0] = gpiod_get_value(gpio_evb_id[0]);
++		evb_id[1] = gpiod_get_value(gpio_evb_id[1]);
++		if (evb_id[0] & evb_id[1]) {
++			plat->arbel_rev_a = true;
++			iowrite16((u16)(SR_MII_CTRL1 >> 9), base + IND_AC_INDX);
++			iowrite16(BIT(0), base + 0x1c2);
++		}
+ 	}
+ 
+ 	return plat;
+diff --git a/include/linux/stmmac.h b/include/linux/stmmac.h
+index 95aed3d3c947..fe65f0cdedf1 100644
+--- a/include/linux/stmmac.h
++++ b/include/linux/stmmac.h
+@@ -303,6 +303,7 @@ struct plat_stmmacenet_data {
+ 	int has_xgmac;
+ 	u8 vlan_fail_q;
+ 	unsigned int eee_usecs_rate;
++	bool arbel_rev_a;
+ 	struct pci_dev *pdev;
+ 	int int_snapshot_num;
+ 	int ext_snapshot_num;
+-- 
+2.43.0
+

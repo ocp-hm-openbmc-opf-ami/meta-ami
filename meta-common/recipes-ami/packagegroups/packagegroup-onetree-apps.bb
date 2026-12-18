@@ -18,6 +18,7 @@ PACKAGES = "\
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-rtp', '${PN}-rtp', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-msccraid', '${PN}-msccraid', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-intel-pfr', '${PN}-intel-pfr', '', d)} \
+		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-ami-pfr', '${PN}-ami-pfr', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-gpgpu', '${PN}-gpgpu', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-acd', '${PN}-acd', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-asd', '${PN}-asd', '', d)} \
@@ -38,6 +39,7 @@ PACKAGES = "\
         ${@bb.utils.contains('IMAGE_FEATURES', 'onetree-gpio-presence', '${PN}-gpio-presence', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-fru', '${PN}-fru', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-sel', '${PN}-sel', '', d)} \
+		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-certificate-mgmt', '${PN}-certificate-mgmt', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-postcode', '${PN}-postcode', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-pef-alert', '${PN}-pef-alert', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-snmp', '${PN}-snmp', '', d)} \
@@ -58,10 +60,12 @@ PACKAGES = "\
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-ipmi-blobs', '${PN}-ipmi-blobs', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-biosconfig-manager', '${PN}-biosconfig-manager', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-spdm', '${PN}-spdm', '', d)} \
+                ${@bb.utils.contains('IMAGE_FEATURES', 'onetree-libest', '${PN}-libest', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-network', '${PN}-network', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-network-system-firewall-support', '${PN}-network-system-firewall-support', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-network-advanced-route-support', '${PN}-network-advanced-route-support', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-network-bonding-support', '${PN}-network-bonding-support', '', d)} \
+		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-network-default-bonding-support', '${PN}-network-default-bonding-support', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-network-openssl-support', '${PN}-network-openssl-support', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-network-disable-ping-support', '${PN}-network-disable-ping-support', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-network-iperf3-support', '${PN}-network-iperf3-support', '', d)} \
@@ -74,6 +78,7 @@ PACKAGES = "\
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-hw-failsafe-boot', '${PN}-hw-failsafe-boot', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-single-spi-abr', '${PN}-single-spi-abr', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-sync-conf', '${PN}-sync-conf', '', d)} \
+		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-bmc-section-flash', '${PN}-bmc-section-flash', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-ipmi-ssif', '${PN}-ipmi-ssif', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-nvidiasipack', '${PN}-nvidiasipack', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-tools', '${PN}-tools', '', d)} \
@@ -86,6 +91,7 @@ PACKAGES = "\
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-network-persist-mac-support', '${PN}-network-persist-mac-support', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-network-avahi-support', '${PN}-network-avahi-support', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-phosphor-ipmi-flash', '${PN}-phosphor-ipmi-flash', '', d)} \
+		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-sw-emmc', '${PN}-sw-emmc', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-pldm', '${PN}-pldm', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-bmc-services-ready', '${PN}-bmc-services-ready', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-cxl-mgmt', '${PN}-cxl-mgmt', '', d)} \
@@ -93,16 +99,32 @@ PACKAGES = "\
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-network-ncsi-non-aen-support', '${PN}-network-ncsi-non-aen-support', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-network-ncsi-channel-timer', '${PN}-network-ncsi-channel-timer', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-network-ncsi-async-reset-support', '${PN}-network-ncsi-async-reset-support', '', d)} \
+		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-network-ncsi-intel-oem-bmc2host', '${PN}-network-ncsi-intel-oem-bmc2host', '', d)} \
+		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-network-ncsi-intel-oem-bmc2host-oob', '${PN}-network-ncsi-intel-oem-bmc2host-oob', '', d)} \
+		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-network-ncsi-intel-oem-bmc2host-both', '${PN}-network-ncsi-intel-oem-bmc2host-both', '', d)} \
         ${@bb.utils.contains('IMAGE_FEATURES', 'onetree-rm', '${PN}-rm', '', d)} \
         ${@bb.utils.contains('IMAGE_FEATURES', 'onetree-psm', '${PN}-psm', '', d)} \
+        ${@bb.utils.contains('IMAGE_FEATURES', 'onetree-fabric', '${PN}-fabric', '', d)} \
         ${@bb.utils.contains('IMAGE_FEATURES', 'onetree-rpc', '${PN}-rpc', '', d)} \
+		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-cdu', '${PN}-cdu', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-multi-host-support', '${PN}-multi-host-support', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-telemetry', '${PN}-telemetry', '', d)} \
                 ${@bb.utils.contains('IMAGE_FEATURES', 'onetree-ipmb', '${PN}-ipmb', '', d)} \
                 ${@bb.utils.contains('IMAGE_FEATURES', 'onetree-phosphor-health-monitor', '${PN}-phosphor-health-monitor', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-mac-eeprom-support', '${PN}-onetree-mac-eeprom-support','', d)} \
+                ${@bb.utils.contains('IMAGE_FEATURES', 'onetree-oks-edaf', '${PN}-onetree-oks-edaf', '', d)} \
 		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-emmc-fsck-on-por', '${PN}-emmc-fsck-on-por', '', d)} \
+		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-usbg-mgmt', '${PN}-usbg-mgmt', '', d)} \
+		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-bmc-auto-recovery', '${PN}-bmc-auto-recovery', '', d)} \
+		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-emmc-media-redirect', '${PN}-emmc-media-redirect', '', d)} \
+		${@bb.utils.contains('IMAGE_FEATURES', 'onetree-sd-media-redirect', '${PN}-sd-media-redirect', '', d)} \
 		"
+
+
+SUMMARY:${PN}-libest = "libEST client and BMC certificate enrollment agent"
+DESCRIPTION:${PN}-libest = "EST (RFC 7030) client and the est-client-agent that enrolls and renews the BMC identity certificate."
+RDEPENDS:${PN}-libest = " libest est-client-agent "
+#-----------------------------------#
 
 SUMMARY:${PN}-brcmraid = "EP : Broadcom RAID"
 DESCRIPTION:${PN}-brcmraid = "Service that manage Broadcom Storelib7 RAID/HBA controllers"
@@ -162,8 +184,9 @@ SUPPORTED_VENDOR:${PN}-fwupdate = "ALL"
 
 SUMMARY:${PN}-fwupdate-cpld-update = " CPLD Update"
 DESCRIPTION:${PN}-fwupdate-cpld-update = "Supports to update Firmware for CPLD "
-RDEPENDS:${PN}-fwupdate-cpld-update = " \
-			"
+# bhs-cpld-update ships only on BHS builds (:bhs-features override).
+RDEPENDS:${PN}-fwupdate-cpld-update = ""
+RDEPENDS:${PN}-fwupdate-cpld-update:bhs-features = " bhs-cpld-update "
 SUPPORTED_VENDOR:${PN}-fwupdate-cpld-update = "ALL"
 #-----------------------------------#
 
@@ -183,6 +206,19 @@ SUMMARY:${PN}-intel-pfr = "Intel Platform Firmware Resilience (PFR)"
 DESCRIPTION:${PN}-intel-pfr = "Monitor and validate firmware integrity using an Intel FPGA"
 RDEPENDS:${PN}-intel-pfr = ""
 SUPPORTED_VENDOR:${PN}-intel-pfr = "INTEL"
+#-----------------------------------#
+
+SUMMARY:${PN}-ami-pfr = "EP : AMI Platform Firmware Resilience (PFR)"
+DESCRIPTION:${PN}-ami-pfr = "Communicates with the AMI PFR Root of Trust (PRoT) over MCTP over I2C: \
+				boot checkpoints, PFR firmware update and PRoT version/log"
+RDEPENDS:${PN}-ami-pfr = " ami-pfr-tool \
+			   ami-pfr-fw-update \
+			   ami-pfr-mtd-util \
+			   bmc-boot-check \
+			   tzdata-core \
+			   zram \
+			   "
+SUPPORTED_VENDOR:${PN}-ami-pfr = "EVB-2600 INTEL_2700"
 #-----------------------------------#
 
 SUMMARY:${PN}-rtp = "EP : Redfish"
@@ -302,7 +338,11 @@ SUMMARY:${PN}-sensors = "AMI Core Features: Sensor Monitoring"
 DESCRIPTION:${PN}-sensors = " Collection of sensor applications that provides \
 				diffrent type of sensors such as: ADC, PSU, Power,\
 				 NVME, Watchdog etc..."
-RDEPENDS:${PN}-sensors = " dbus-sensors sensor-reader emmc-enable "
+RDEPENDS:${PN}-sensors = " \
+				dbus-sensors \
+				sensor-reader \
+				${@bb.utils.contains('IMAGE_FEATURES', 'onetree-sw-emmc', '', 'emmc-enable', d)} \
+			"
 SUPPORTED_VENDOR:${PN}-sensors = "ALL"
 #-----------------------------------#
 
@@ -345,6 +385,12 @@ DESCRIPTION:${PN}-sel = " Records and manages system events, providing \
 			  logs for debugging and monitoring hardware issues"
 RDEPENDS:${PN}-sel = " phosphor-sel-logger"
 SUPPORTED_VENDOR:${PN}-sel = "ALL"
+#-----------------------------------#
+
+SUMMARY:${PN}-certificate-mgmt = "AMI Core Features: Certificate Management"
+DESCRIPTION:${PN}-certificate-mgmt = " Manages certificates used by BMC services and interfaces"
+RDEPENDS:${PN}-certificate-mgmt = " phosphor-certificate-manager"
+SUPPORTED_VENDOR:${PN}-certificate-mgmt = "ALL"
 #-----------------------------------#
 
 SUMMARY:${PN}-postcode = "AMI Core Features: Post Code Manager"
@@ -499,6 +545,12 @@ RDEPENDS:${PN}-phosphor-ipmi-flash = " \
 SUPPORTED_VENDOR:${PN}-phosphor-ipmi-flash = "ALL"
 #-----------------------------------#
 
+SUMMARY:${PN}-sw-emmc = "AMI Core Features: Software eMMC Boot"
+DESCRIPTION:${PN}-sw-emmc = "Support booting the software image from eMMC"
+RDEPENDS:${PN}-sw-emmc = ""
+SUPPORTED_VENDOR:${PN}-sw-emmc = "ALL"
+#-----------------------------------#
+
 SUMMARY:${PN}-hw-failsafe-boot = "AMI Core Features: Dual Image Hardware Failsafe Boot"
 DESCRIPTION:${PN}-hw-failsafe-boot = "Support to Recovery from Hardware Failure for dual image feature"
 RDEPENDS:${PN}-hw-failsafe-boot = " \
@@ -545,7 +597,10 @@ SUMMARY:${PN}-extlog = "AMI Core Features : Extlog Support"
 DESCRIPTION:${PN}-extlog = "This feature will store the extendedlog data \
 			    based on the configurations the request and response data \
 			    of the incoming ipmi commands will be logged"
-RDEPENDS:${PN}-extlog = " extlog-configs emmc-enable"
+RDEPENDS:${PN}-extlog = " \
+				extlog-configs \
+				${@bb.utils.contains('IMAGE_FEATURES', 'onetree-sw-emmc', '', 'emmc-enable', d)} \
+			"
 SUPPORTED_VENDOR:${PN}-extlog = "ALL"
 
 #-----------------------------------#
@@ -645,6 +700,15 @@ RDEPENDS:${PN}-network-bonding-support = " phosphor-network \
 SUPPORTED_VENDOR:${PN}-network-bonding-support = "ALL"
 #-----------------------------------#
 
+SUMMARY:${PN}-network-default-bonding-support = "AMI Core Features: Default Network Bonding Support"
+DESCRIPTION:${PN}-network-default-bonding-support = "This feature provides default configuration for network bonding, ensuring that the system has a pre-configured bonding setup out-of-the-box."
+RDEPENDS:${PN}-network-default-bonding-support = " phosphor-network \
+                                                   phosphor-ipmi-net \
+                                                   ${PN}-network-bonding-support \
+                                                   systemd "
+SUPPORTED_VENDOR:${PN}-network-default-bonding-support = "ALL"
+#-----------------------------------#
+
 SUMMARY:${PN}-network-openssl-support = "AMI Core Features: Openssl FIPS Support"
 DESCRIPTION:${PN}-network-openssl-support = "OpenSSL FIPS (Federal Information Processing Standard) is a mode of OpenSSL that ensures cryptographic operations meet FIPS 140-2 security standards, providing a validated and secure environment for encryption and cryptographic modules used in sensitive applications."
 RDEPENDS:${PN}-network-openssl-support = " openssl-manager fips-openssl "
@@ -726,6 +790,32 @@ RDEPENDS:${PN}-network-ncsi-channel-timer = " phosphor-network \
                                             "
 SUPPORTED_VENDOR:${PN}-network-ncsi-channel-timer = "ALL"
 #-----------------------------------#
+
+SUMMARY:${PN}-network-ncsi-intel-oem-bmc2host = "AMI Core Features: NCSI Intel OEM BMC and Host"
+DESCRIPTION:${PN}-network-ncsi-intel-oem-bmc2host = "Allow network traffic among the BMC and host."
+RDEPENDS:${PN}-network-ncsi-intel-oem-bmc2host = " phosphor-network \
+                                                   systemd \
+                                                  "
+SUPPORTED_VENDOR:${PN}-network-ncsi-intel-oem-bmc2host = "ALL"
+#-----------------------------------#
+
+SUMMARY:${PN}-network-ncsi-intel-oem-bmc2host-both = "AMI Core Features: NCSI Intel OEM BMC, Host and Out-of-Band Network"
+DESCRIPTION:${PN}-network-ncsi-intel-oem-bmc2host-both = "Allow network traffic among the BMC, host, and out-of-band network."
+RDEPENDS:${PN}-network-ncsi-intel-oem-bmc2host-both = " phosphor-network \
+                                                   systemd \
+                                                  "
+SUPPORTED_VENDOR:${PN}-network-ncsi-intel-oem-bmc2host-both = "ALL"
+#-----------------------------------#
+
+
+SUMMARY:${PN}-network-ncsi-intel-oem-bmc2host-oob = "AMI Core Features: NCSI Intel OEM BMC and Out-of-Band Network"
+DESCRIPTION:${PN}-network-ncsi-intel-oem-bmc2host-oob = "Allow network traffic among the BMC and out-of-band network."
+RDEPENDS:${PN}-network-ncsi-intel-oem-bmc2host-oob = " phosphor-network \
+                                                   systemd \
+                                                  "
+SUPPORTED_VENDOR:${PN}-network-ncsi-intel-oem-bmc2host-oob = "ALL"
+#-----------------------------------#
+
 SUMMARY:${PN}-network-ncsi-async-reset-support = "AMI Core Features: NCSI Async Reset Support"
 DESCRIPTION:${PN}-network-ncsi-async-reset-support = "This feature detects asynchronous reset on the network controller and reconfigures the link"
 RDEPENDS:${PN}-network-ncsi-async-reset-support = " phosphor-network \
@@ -868,10 +958,22 @@ RDEPENDS:${PN}-psm = " enable-psm-support"
 SUPPORTED_VENDOR:${PN}-psm = "EVB"
 #-----------------------------------#
 
+SUMMARY:${PN}-fabric = "EP : Fabric Manager"
+DESCRIPTION:${PN}-fabric = "AMI Fabric Manageability"
+RDEPENDS:${PN}-fabric = " enable-fabric-support"
+SUPPORTED_VENDOR:${PN}-fabric = "ALL"
+#-----------------------------------#
+
 SUMMARY:${PN}-rpc = "EP : Rack Power Controller"
 DESCRIPTION:${PN}-rpc = "AMI Rack Power Controller"
 RDEPENDS:${PN}-rpc = " enable-rackpowercontroller-support ${PN}-psm"
 SUPPORTED_VENDOR:${PN}-rpc = "EVB"
+#-----------------------------------#
+
+SUMMARY:${PN}-cdu = "EP : Liquid Cooling"
+DESCRIPTION:${PN}-cdu = "AMI Liquid Cooling Management"
+RDEPENDS:${PN}-cdu = " "
+SUPPORTED_VENDOR:${PN}-cdu = "EVB"
 #-----------------------------------#
 
 SUMMARY:${PN}-multi-host-support = "AMI Core Features: OneTree Multi Host Support"
@@ -904,10 +1006,39 @@ RDEPENDS:${PN}-onetree-mac-eeprom-support = " "
 SUPPORTED_VENDOR:${PN}-onetree-mac-eeprom-support = "EVB-2600 INTEL_BHS OKS_2700 INTEL_2700"
 #-----------------------------------#
 
+SUMMARY:${PN}-onetree-oks-edaf = "OKS eDAF support"
+DESCRIPTION:${PN}-onetree-oks-edaf = "Enables the eDAF SPI0 rebind"
+RDEPENDS:${PN}-onetree-oks-edaf = "bmc-boot-done"
+SUPPORTED_VENDOR:${PN}-onetree-oks-edaf = "OKS_2700 "
+#-----------------------------------#
+
 SUMMARY:${PN}-emmc-fsck-on-por = "AMI Core Features : eMMC Fsck on Power-On-Reset"
 DESCRIPTION:${PN}-emmc-fsck-on-por = "Runs fsck on the eMMC data partitions after a power-on-reset to recover from unclean unmounts"
 RDEPENDS:${PN}-emmc-fsck-on-por = " \
 				emmc-fsck-on-por \
 			"
 SUPPORTED_VENDOR:${PN}-emmc-fsck-on-por = "ALL"
+#-----------------------------------#
+
+SUMMARY:${PN}-usbg-mgmt = "AMI Core Features: OneTree USB Gadget Management"
+DESCRIPTION:${PN}-usbg-mgmt = "OneTree USB Gadget Management for cross platform"
+RDEPENDS:${PN}-usbg-mgmt = " usbg-mgmt "
+SUPPORTED_VENDOR:${PN}-usbg-mgmt = "ALL"
+#-----------------------------------#
+
+SUMMARY:${PN}-emmc-media-redirect = "AMI Core Features: eMMC based Media Redirection"
+DESCRIPTION:${PN}-emmc-media-redirect = "Redirects images stored on the eMMC LMEDIA partition (/tmp/lmedia) to the host"
+RDEPENDS:${PN}-emmc-media-redirect = " \
+				virtual-media \
+				emmc-enable \
+			"
+SUPPORTED_VENDOR:${PN}-emmc-media-redirect = "ALL"
+#-----------------------------------#
+
+SUMMARY:${PN}-sd-media-redirect = "AMI Core Features: SD card based Media Redirection"
+DESCRIPTION:${PN}-sd-media-redirect = "Redirects images stored on the SD card (/tmp/sdmedia) to the host"
+RDEPENDS:${PN}-sd-media-redirect = " \
+				virtual-media \
+			"
+SUPPORTED_VENDOR:${PN}-sd-media-redirect = "ALL"
 #-----------------------------------#

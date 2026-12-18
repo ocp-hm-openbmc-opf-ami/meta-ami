@@ -1,0 +1,77 @@
+From: AMI PQC Migration <spdm@ami.com>
+Subject: [PATCH] spdm_crypt_lib: accept explicitly encoded cA=FALSE in leaf basicConstraints
+
+libspdm only accepts a leaf certificate basicConstraints value of
+SEQUENCE {} (30 00) for cA=FALSE, which is the strict DER encoding
+(DEFAULT values must be omitted). Some responders, e.g. Broadcom
+MegaRAID 9660-16i (SAS4xxx) firmware 8.18, encode the default explicitly
+as SEQUENCE { BOOLEAN FALSE } (30 03 01 01 00). The value is semantically
+identical, but libspdm rejects it, so GET_CERTIFICATE fails with:
+
+  !!! VerifyCertificateChainBuffer - FAIL (leaf certificate check failed)!!!
+
+Accept the explicit encoding as cA=FALSE in both the GET_CERTIFICATE and
+SET_CERTIFICATE leaf checks. cA=TRUE handling is unchanged.
+
+Upstream-Status: Inappropriate [AMI specific interoperability workaround]
+
+---
+diff --git a/library/spdm_crypt_lib/libspdm_crypt_cert.c b/library/spdm_crypt_lib/libspdm_crypt_cert.c
+index e128bfa..7a4881d 100644
+--- a/library/spdm_crypt_lib/libspdm_crypt_cert.c
++++ b/library/spdm_crypt_lib/libspdm_crypt_cert.c
+@@ -161,6 +161,11 @@
+  * encoded. */
+ #define BASIC_CONSTRAINTS_CA_FALSE {0x30, 0x00}
+ 
++/* Leaf certificate basic constraints with cA field explicitly encoded as false. This is not valid
++ * DER, but some devices (e.g. Broadcom SAS4xxx/9660 controllers) emit it in their leaf
++ * certificates. It is semantically identical to BASIC_CONSTRAINTS_CA_FALSE. */
++#define BASIC_CONSTRAINTS_CA_FALSE_EXPLICIT {0x30, 0x03, 0x01, 0x01, 0x00}
++
+ /* Leaf certificate basic constraints with cA field set to true. */
+ #define BASIC_CONSTRAINTS_CA_TRUE {0x30, 0x03, 0x01, 0x01, 0xFF}
+ 
+@@ -1106,6 +1111,7 @@ static bool libspdm_verify_leaf_cert_basic_constraints(const uint8_t *cert, size
+     size_t len;
+ 
+     uint8_t basic_constraints_false_case[] = BASIC_CONSTRAINTS_CA_FALSE;
++    uint8_t basic_constraints_false_explicit_case[] = BASIC_CONSTRAINTS_CA_FALSE_EXPLICIT;
+ 
+     len = LIBSPDM_MAX_BASIC_CONSTRAINTS_CA_LEN;
+ 
+@@ -1129,6 +1135,13 @@ static bool libspdm_verify_leaf_cert_basic_constraints(const uint8_t *cert, size
+         return true;
+     }
+ 
++    if ((len == sizeof(basic_constraints_false_explicit_case)) &&
++        (libspdm_consttime_is_mem_equal(cert_basic_constraints,
++                                        basic_constraints_false_explicit_case,
++                                        sizeof(basic_constraints_false_explicit_case)))) {
++        return true;
++    }
++
+     return false;
+ }
+ 
+@@ -1162,6 +1175,7 @@ static bool libspdm_verify_set_cert_leaf_cert_basic_constraints(
+     size_t len;
+ 
+     const uint8_t basic_constraints_false_case[] = BASIC_CONSTRAINTS_CA_FALSE;
++    const uint8_t basic_constraints_false_explicit_case[] = BASIC_CONSTRAINTS_CA_FALSE_EXPLICIT;
+     const uint8_t basic_constraints_true_case[] = BASIC_CONSTRAINTS_CA_TRUE;
+ 
+     len = LIBSPDM_MAX_BASIC_CONSTRAINTS_CA_LEN;
+@@ -1183,6 +1197,12 @@ static bool libspdm_verify_set_cert_leaf_cert_basic_constraints(
+                                                 sizeof(basic_constraints_false_case)))) {
+                 return true;
+             }
++            if ((len == sizeof(basic_constraints_false_explicit_case)) &&
++                (libspdm_consttime_is_mem_equal(cert_basic_constraints,
++                                                basic_constraints_false_explicit_case,
++                                                sizeof(basic_constraints_false_explicit_case)))) {
++                return true;
++            }
+         }
+     } else {
+         /* Alias certificate model. */

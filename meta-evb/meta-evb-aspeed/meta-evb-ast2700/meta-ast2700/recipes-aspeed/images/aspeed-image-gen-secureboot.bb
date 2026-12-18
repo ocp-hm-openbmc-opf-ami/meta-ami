@@ -927,6 +927,20 @@ python do_deploy() {
             "cot_uboot_sign_key_name": "test_bl3_ecdsa_secp384r1",
             "caliptra_manifest_config": "ast2700a1-default-ecc-lms-manifest.toml",
             "caliptra_manifest_config_irot": "ast2700a1-irot-ecc-lms-manifest.toml"
+        },
+        {
+            "mode": "ecdsa384-kernel-lms",
+            "otptool_json": "2700A1_ECDSA384.json",
+            "fmc_image_enable": "1",
+            "rot_ecc_key_name" : "test_oem_dss_private_key_ecdsa384_1.pem",
+            "rot_ecc_key_index" : "1",
+            "rot_lms_key_name" : "",
+            "rot_lms_key_index" : "",
+            "cot_kernel_algo": "lms-sha256-h10-w4",
+            "cot_kernel_hash": "sha256",
+            "cot_uboot_sign_key_name": "lms",
+            "caliptra_manifest_config": "ast2700a1-default-ecc-manifest.toml",
+            "caliptra_manifest_config_irot": "ast2700a1-irot-ecc-manifest.toml"
         }
     ]
 
@@ -950,6 +964,16 @@ python do_deploy() {
             "cot_uboot_sign_key_name": "test_bl3_ecdsa_secp384r1",
             "caliptra_manifest_config": "ast2700-default-ecc-lms-manifest.toml",
             "caliptra_manifest_config_irot": "ast2700-irot-ecc-lms-manifest.toml"
+        },
+        {
+            "mode": "ecdsa384-kernel-lms",
+            "otptool_json": "2700A2_ECDSA384.json",
+            "fmc_image_enable": "0",
+            "cot_kernel_algo": "lms-sha256-h10-w4",
+            "cot_kernel_hash": "sha256",
+            "cot_uboot_sign_key_name": "lms",
+            "caliptra_manifest_config": "ast2700-default-ecc-manifest.toml",
+            "caliptra_manifest_config_irot": "ast2700-irot-ecc-manifest.toml"
         }
     ]
 
