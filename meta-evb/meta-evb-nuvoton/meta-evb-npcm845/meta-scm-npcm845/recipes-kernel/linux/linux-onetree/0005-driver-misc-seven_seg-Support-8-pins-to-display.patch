@@ -1,0 +1,190 @@
+From b7a6c4451fbecf1979e247f287dc567752dbd271 Mon Sep 17 00:00:00 2001
+From: Mia Lin <mimi05633@gmail.com>
+Date: Fri, 19 Jul 2024 09:22:28 +0800
+Subject: [PATCH 1/1] driver: misc: seven_seg: Support 8 pins to display
+
+- Keep the status of post code
+- Fix unbind panic and bind fail issue
+
+Upstream-Status: Inappropriate [oe-specific]
+
+Signed-off-by: Mia Lin <mimi05633@gmail.com>
+---
+diff --git a/drivers/misc/seven_seg_disp.c b/drivers/misc/seven_seg_disp.c
+index 22c8abcf9..5f52845b4 100644
+--- a/drivers/misc/seven_seg_disp.c
++++ b/drivers/misc/seven_seg_disp.c
+@@ -71,15 +71,15 @@ static int seven_seg_disp_close(struct inode *inode, struct file *filp)
+ 	return 0;
+ }
+ 
+-static u16 convert_to_disp_data(char *buf)
++static u8 convert_to_disp_data(char *buf)
+ {
+ 	u8 low_display;
+ 	u8 high_display;
+-	u16 led_value;
++	u8 led_value;
+ 	
+-	high_display = seven_seg_bits[hex_to_bin(buf[1])];
+-	low_display = seven_seg_bits[hex_to_bin(buf[2])];
+-	led_value = low_display | (high_display << 8);
++	high_display = hex_to_bin(buf[1]);
++	low_display = hex_to_bin(buf[2]);
++	led_value = low_display | (high_display << 4);
+ 
+ 	return led_value;
+ }
+@@ -134,7 +134,7 @@ void seven_seg_rem_cdev(struct seven_seg_disp_dev *disp_dev)
+ }
+ 
+ int seven_seg_setup_cdev(struct seven_seg_disp_dev *disp_dev,
+-	void (*update_disp_data)(struct device *, u16 data))
++	void (*update_disp_data)(struct device *, u8 data))
+ {
+ 	struct device *dev;
+ 	int err;
+diff --git a/drivers/misc/seven_seg_disp.h b/drivers/misc/seven_seg_disp.h
+index 12a9505b2..e6b2863d1 100644
+--- a/drivers/misc/seven_seg_disp.h
++++ b/drivers/misc/seven_seg_disp.h
+@@ -18,17 +18,17 @@
+ 
+ struct seven_seg_disp_dev {
+ 	bool disp_data_valid;
+-	u16 current_seven_seg_disp_data;
++	u8 current_seven_seg_disp_data;
+ 	char seven_seg_disp_data_array[MAX_DISP_CHAR_SIZE];
+ 	int seven_seg_array[2];
+ 	struct device parent;
+ 	struct device *dev;
+ 	struct cdev cdev;
+-	void (*update_seven_seg_data)(struct device *, u16 data);
++	void (*update_seven_seg_data)(struct device *, u8 data);
+ };
+ 
+ int seven_seg_setup_cdev(struct seven_seg_disp_dev *disp_dev,
+-	void (*update_disp_data)(struct device *, u16 data));
++	void (*update_disp_data)(struct device *, u8 data));
+ 
+ void seven_seg_rem_cdev(struct seven_seg_disp_dev *disp_dev);
+ 
+diff --git a/drivers/misc/seven_seg_gpio.c b/drivers/misc/seven_seg_gpio.c
+index 5fd78fb7a..f34c8bb05 100644
+--- a/drivers/misc/seven_seg_gpio.c
++++ b/drivers/misc/seven_seg_gpio.c
+@@ -29,17 +29,18 @@ struct gpio_pins {
+ };
+ 
+ struct seven_seg_gpio_info {
+-	u16 curr_disp_value;
++	u8 curr_disp_value;
+ 	u16 refresh_interval;
+-	struct gpio_pins pins[16];
++	struct gpio_pins pins[8];
++	struct seven_seg_disp_dev *disp_dev;
+ };
+ 
+-static void update_seven_seg_gpio_data(struct device *dev, u16 data)
++static void update_seven_seg_gpio_data(struct device *dev, u8 data)
+ {
+ 	struct platform_device *pdev;
+ 	struct seven_seg_gpio_info *gpio_info;
+ 	int i;
+-	
++
+ 	pdev = container_of(dev, struct platform_device, dev);
+ 	if (pdev == NULL) {
+ 		pr_err("invalid NULL platform_device\n");
+@@ -53,10 +54,7 @@ static void update_seven_seg_gpio_data(struct device *dev, u16 data)
+ 	}
+ 	gpio_info->curr_disp_value = data;
+ 
+-	for (i = 0; i <16 ; i++)
+-		gpiod_set_value(gpio_info->pins[i].gpiod, 0);
+-	mdelay(gpio_info->refresh_interval/10);
+-	for (i = 0; i <16 ; i++) 
++	for (i = 0; i <8 ; i++)
+ 	{
+ 		if (data & 0x01)
+ 			gpiod_set_value(gpio_info->pins[i].gpiod, 1);
+@@ -65,9 +63,6 @@ static void update_seven_seg_gpio_data(struct device *dev, u16 data)
+ 
+ 		data >>= 1;
+ 	}
+-	mdelay(gpio_info->refresh_interval);
+-	for (i = 0; i <16 ; i++)
+-		gpiod_set_value(gpio_info->pins[i].gpiod, 0);
+ }
+ 
+ 
+@@ -96,43 +91,52 @@ static int seven_seg_gpio_probe(struct platform_device *pdev)
+ 
+ 	pdev->dev.of_node= of_find_compatible_node(NULL, NULL,"seven-seg-gpio-dev");
+ 	if(! pdev->dev.of_node)
+-		return -ENOMEM;      
+-	
+-	
++		return -ENOMEM;
++
++
+ 	result = of_property_read_u32(pdev->dev.of_node,
+ 		"refresh-interval-ms", &interval);
+ 
+ 	gpio_info->refresh_interval = result ? DEFAULT_REFRESH_INTERVAL_MS :interval;
+ 	pr_err("refresh_interval=%d\n",gpio_info->refresh_interval);
+-	
+-	for (i = 0; i < 16; i++) {
++
++	for (i = 0; i < 8; i++) {
+ 		gpiod = gpiod_get_index(&pdev->dev, "seven",
+-			i, GPIOD_OUT_HIGH);
++			i, GPIOD_ASIS);
+ 		if (IS_ERR(gpiod))
+ 			return PTR_ERR(gpiod);
+ 		else
+-		{			
++		{
+ 			gpio_info->pins[i].gpiod=gpiod;
+ 			gpio_info->pins[i].bit_offset = desc_to_gpio(gpiod);
+-			gpiod_set_value(gpio_info->pins[i].gpiod, 0);
+ 		}
+ 	}
+-			
+-	
++
++
+ 	platform_set_drvdata(pdev, gpio_info);
+ 	disp_dev = devm_kzalloc(dev, sizeof(struct seven_seg_disp_dev),GFP_KERNEL);
+ 	disp_dev->parent = *dev;
+ 	seven_seg_setup_cdev(disp_dev, &update_seven_seg_gpio_data);
+-	
++	gpio_info->disp_dev = disp_dev;
++
+ 	return 0;
+ }
+ 
+ static void seven_seg_gpio_remove(struct platform_device *pdev)
+ {
+-	struct seven_seg_disp_dev *disp_dev =
+-				container_of(&pdev->dev,
+-				struct seven_seg_disp_dev, parent);
++	struct seven_seg_gpio_info *gpio_info;
++	struct seven_seg_disp_dev *disp_dev;
++
++	gpio_info = platform_get_drvdata(pdev);
++	disp_dev = gpio_info->disp_dev;
++
+ 	seven_seg_rem_cdev(disp_dev);
++
++	/* Release gpio */
++	for (int i=0; i < 8; i++) {
++		gpiod_put(gpio_info->pins[i].gpiod);
++	}
++
+ 	platform_set_drvdata(pdev, NULL);
+ }
+ 
+-- 
+2.43.0
+

@@ -1,0 +1,70 @@
+Subject: [PATCH] timedated: log SEL timestamp clock synchronization pairs
+
+Log generic System Event records with sensor number 0xFF for IPMI
+sensor-specific offset 5.
+Write the first record before updating CLOCK_REALTIME and the second only
+after success. Use Logging.Create, the same persistence API used by the
+AMI SEL helper. SEL logging failures are warnings and do not block time updates.
+
+Mode-only and timezone-only updates do not change the SEL timestamp clock.
+
+Upstream-Status: Inappropriate [platform specific SEL logging]
+
+---
+ src/timedate/timedated.c | 30 ++++++++++++++++++++++++++++++
+ 1 file changed, 30 insertions(+)
+
+diff --git a/src/timedate/timedated.c b/src/timedate/timedated.c
+--- a/src/timedate/timedated.c
++++ b/src/timedate/timedated.c
+@@ -848,6 +848,28 @@ static int method_set_local_rtc(sd_bus_message *m, void *userdata, sd_bus_error *err
+         return sd_bus_reply_method_return(m, NULL);
+ }
+ 
++static int log_clock_sync(sd_bus *bus, bool post) {
++        int r;
++
++        /* Sensor-specific byte 2: bit 7 selects the second record; clock type 0 is SEL. */
++        r = sd_bus_call_method(
++                        bus, "xyz.openbmc_project.Logging", "/xyz/openbmc_project/logging",
++                        "xyz.openbmc_project.Logging.Create", "Create", NULL, NULL,
++                        "ssa{ss}", post ? "Post-Clock Change" : "Pre-Clock Change",
++                        "xyz.openbmc_project.Logging.Entry.Level.Informational", 7,
++                        "SENSOR_NUMBER", "255",
++                        "SENSOR_TYPE", "18",
++                        "EVENT_TYPE", "111",
++                        "EVENT_DIR", "1",
++                        "GENERATOR_ID", "32",
++                        "RECORD_TYPE", "2",
++                        "SENSOR_DATA", post ? "C580FF" : "C500FF");
++        if (r < 0)
++                return r;
++
++        return 0;
++}
++
+ static int method_set_time(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+         sd_bus *bus = sd_bus_message_get_bus(m);
+         int relative, interactive, r;
+@@ -920,6 +942,10 @@ static int method_set_time(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+         if (r < 0 && r != -ENODATA)
+                 return r;
+ 
++        r = log_clock_sync(bus, false);
++        if (r < 0)
++                log_warning_errno(r, "Failed to log pre-clock change SEL, ignoring: %m");
++
+         timespec_store(&ts, timespec_load(&ts) + (now(CLOCK_MONOTONIC) - start));
+ 
+         /* Set system clock */
+@@ -938,6 +964,10 @@ static int method_set_time(sd_bus_message *m, void *userdata, sd_bus_error *error) {
+                         log_debug_errno(r, "Failed to update hardware clock, ignoring: %m");
+         }
+ 
++        r = log_clock_sync(bus, true);
++        if (r < 0)
++                log_warning_errno(r, "Failed to log post-clock change SEL, ignoring: %m");
++
+         log_struct(LOG_INFO,
+                    "MESSAGE_ID=" SD_MESSAGE_TIME_CHANGE_STR,
+                    "REALTIME="USEC_FMT, timespec_load(&ts),

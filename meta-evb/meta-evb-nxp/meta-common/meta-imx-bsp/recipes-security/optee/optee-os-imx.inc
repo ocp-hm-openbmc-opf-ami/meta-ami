@@ -1,5 +1,7 @@
 require optee-os-common-imx.inc
 
+export CRYPTOGRAPHY_OPENSSL_NO_LEGACY = "1"
+
 do_compile:arm() {
     oe_runmake -C ${S} all uTee
 }

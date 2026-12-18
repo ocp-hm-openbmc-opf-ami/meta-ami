@@ -1,0 +1,93 @@
+From: OpenBMC AST2700 development <ast2700@localhost>
+Subject: [PATCH] tools: reserve FIT space for LMS signatures up front
+
+mkimage grows the FIT 1 KiB at a time on -ENOSPC and re-signs every node
+on each retry. With LMS each retry consumes key leaves (132 leaves for 11
+configurations) and each retry also grows the key DTB permanently.
+
+Reserve room for every LMS signature node before the first attempt, so
+each node is signed exactly once.
+
+Upstream-Status: Inappropriate [AST2700 LMS FIT signing integration]
+
+diff -ruN a/lib/lms/lms-sign.c b/lib/lms/lms-sign.c
+--- a/lib/lms/lms-sign.c	2026-11-13 15:38:06.991368724 +0800
++++ b/lib/lms/lms-sign.c	2026-11-13 15:38:06.992265939 +0800
+@@ -179,4 +179,23 @@
+ 					  info->require_keys);
+ 	return node;
+ }
++/* Room needed for every LMS signature node in a FIT, plus FDT overhead. */
++size_t lms_fit_padding(const void *fit)
++{
++	const struct lms_fit_params *params;
++	const char *algo;
++	size_t padding = 0;
++	int node = -1;
++
++	while ((node = fdt_next_node(fit, node, NULL)) >= 0) {
++		algo = fdt_getprop(fit, node, FIT_ALGO_PROP, NULL);
++		if (!algo || strncmp(algo, "sha256,", 7))
++			continue;
++		params = lms_fit_params_find(algo + 7);
++		if (params)
++			padding += hss_get_signature_len(1, &params->lms_type,
++							 &params->lmots_type) + 1024;
++	}
++	return padding;
++}
+ #endif
+diff -ruN a/tools/fit_image.c b/tools/fit_image.c
+--- a/tools/fit_image.c	2026-11-13 15:38:06.989317940 +0800
++++ b/tools/fit_image.c	2026-11-13 15:38:06.990437487 +0800
+@@ -24,6 +24,10 @@
+ 
+ static struct legacy_img_hdr header;
+ 
++#ifdef LMS_FIT_PADDING
++size_t lms_fit_padding(const void *fit);
++#endif
++
+ static int fit_add_file_data(struct image_tool_params *params, size_t size_inc,
+ 			     const char *tmpfile)
+ {
+@@ -41,6 +45,26 @@
+ 		return -EIO;
+ 	}
+ 
++#ifdef LMS_FIT_PADDING
++	/*
++	 * Each LMS signature consumes a key leaf. Reserve room for all of
++	 * them up front so mkimage never retries and re-signs on -ENOSPC.
++	 */
++	if (!size_inc) {
++		size_t padding = lms_fit_padding(ptr);
++
++		if (padding) {
++			munmap(ptr, sbuf.st_size);
++			close(tfd);
++			size_inc = padding;
++			tfd = mmap_fdt(params->cmdname, tmpfile, size_inc, &ptr,
++				       &sbuf, true, false);
++			if (tfd < 0)
++				return -EIO;
++		}
++	}
++#endif
++
+ 	if (params->keydest) {
+ 		struct stat dest_sbuf;
+ 
+diff -ruN a/tools/Makefile b/tools/Makefile
+--- a/tools/Makefile	2026-11-13 15:38:06.993384023 +0800
++++ b/tools/Makefile	2026-11-13 15:38:06.994536688 +0800
+@@ -204,6 +204,9 @@
+ 
+ HOSTCFLAGS_fit_image.o += -DMKIMAGE_DTC=\"$(CONFIG_MKIMAGE_DTC_PATH)\"
+ HOSTCFLAGS_lms-keygen.o += -I$(srctree)/lib/lms
++ifdef CONFIG_TOOLS_LIBCRYPTO
++HOSTCFLAGS_fit_image.o += -DLMS_FIT_PADDING
++endif
+ 
+ HOSTLDLIBS_dumpimage := $(HOSTLDLIBS_mkimage)
+ HOSTLDLIBS_fit_info := $(HOSTLDLIBS_mkimage)

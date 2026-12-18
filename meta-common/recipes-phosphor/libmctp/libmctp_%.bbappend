@@ -4,6 +4,7 @@ SRC_URI = "git://git.ami.com/core/ami-bmc/one-tree/core/libmctp.git;protocol=htt
            file://default"
 SRCREV = "823b18fbf9d9802a40e1a2800a9f14986209d5cc"
 
+
 PACKAGECONFIG ??= ""
 PACKAGECONFIG[libmctp-kernel-mode] = " -Dmctp-in-kernel-enable=enabled "
 

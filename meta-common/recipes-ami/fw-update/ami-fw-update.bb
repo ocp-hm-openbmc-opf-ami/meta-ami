@@ -8,6 +8,7 @@ LIC_FILES_CHKSUM = "file://${AMIBASE}/COPYING.AMI;md5=65a69a674f34a9f30737c9f0ab
 SRC_URI = " \
     file://gen_fwupd.py \
     file://fwupd.json \
+    file://fwupd_pfr.json \
     file://common.sh \
     file://applyonreset.sh \
     file://apply-onreset.service \
@@ -24,6 +25,9 @@ SRC_URI = " \
     file://flash-raid.sh \
     file://fwupd_singlespiabr.json\
     file://flash-nvme.sh \
+    file://flash-emmc.sh \
+    file://preserveBIOS.json \
+    file://get-bmc-section-version.sh \
 "
 
 inherit allarch
@@ -46,19 +50,30 @@ SYSTEMD_SERVICE:${PN} = "apply-onreset.service"
 
 S = "${WORKDIR}/git"
 B = "${WORKDIR}/build"
+# true for non-PFR images, false for intel-pfr images.
+AMI_FWUPD_NON_PFR_ENABLE = "${@bb.utils.contains('IMAGE_FSTYPES', 'intel-pfr', 'false', 'true', d)}"
 
 do_compile() {
     install -d ${B}
+    # Non-PFR path only
+    if [ "${AMI_FWUPD_NON_PFR_ENABLE}" = "true" ]; then
     
-    # Use fwupd_singlespiabr.json when onetree-single-spi-abr feature is enabled
-    if ${@bb.utils.contains('IMAGE_FEATURES', 'onetree-single-spi-abr', 'true', 'false', d)}; then
-        cp ${UNPACKDIR}/fwupd_singlespiabr.json ${UNPACKDIR}/fwupd.json
+        # Use fwupd_singlespiabr.json when onetree-single-spi-abr feature is enabled
+        if ${@bb.utils.contains('IMAGE_FEATURES', 'onetree-single-spi-abr', 'true', 'false', d)}; then
+            cp ${UNPACKDIR}/fwupd_singlespiabr.json ${UNPACKDIR}/fwupd.json
+        fi
+
+        python3 ${UNPACKDIR}/gen_fwupd.py \
+            --json ${UNPACKDIR}/fwupd.json \
+            --out  ${B}/fwupd.sh
+        chmod 0755 ${B}/fwupd.sh
+    else
+        python3 ${UNPACKDIR}/gen_fwupd.py \
+            --json ${UNPACKDIR}/fwupd_pfr.json \
+            --out  ${B}/fwupd_non_pfr.sh
+        chmod 0755 ${B}/fwupd_non_pfr.sh
     fi
-    
-    python3 ${UNPACKDIR}/gen_fwupd.py \
-        --json ${UNPACKDIR}/fwupd.json \
-        --out  ${B}/fwupd.sh
-    chmod 0755 ${B}/fwupd.sh
+
 }
 
 do_install() {
@@ -69,27 +84,65 @@ do_install() {
     # Common runtime library
     install -m 0755 ${UNPACKDIR}/common.sh ${D}${libexecdir}/fwupd/common.sh
 
-    # Component scripts: install if present
-    for f in \
-        prepare-bmc.sh flash-bmc.sh flash-compbmc.sh cleanup-bmc.sh \
-        prepare-bios.sh flash-bios.sh cleanup-bios.sh \
-        prepare-cpld.sh flash-cpld.sh cleanup-cpld.sh \
-        prepare-pldm.sh flash-pldm.sh cleanup-pldm.sh \
-        prepare-raid.sh flash-raid.sh cleanup-raid.sh \
-        prepare-nvme.sh flash-nvme.sh cleanup-nvme.sh
-    do
-        if [ -f "${UNPACKDIR}/$f" ]; then
-            install -m 0755 "${UNPACKDIR}/$f" "${D}${libexecdir}/fwupd/$f"
+
+    # Non-PFR path only
+    if [ "${AMI_FWUPD_NON_PFR_ENABLE}" = "true" ]; then
+
+        # Component scripts: install if present
+        for f in \
+            prepare-bmc.sh flash-bmc.sh flash-compbmc.sh cleanup-bmc.sh \
+            prepare-bios.sh flash-bios.sh cleanup-bios.sh \
+            prepare-cpld.sh flash-cpld.sh cleanup-cpld.sh \
+            prepare-pldm.sh flash-pldm.sh cleanup-pldm.sh \
+            prepare-raid.sh flash-raid.sh cleanup-raid.sh \
+            prepare-nvme.sh flash-nvme.sh cleanup-nvme.sh \
+            flash-emmc.sh
+        do
+            if [ -f "${UNPACKDIR}/$f" ]; then
+                install -m 0755 "${UNPACKDIR}/$f" "${D}${libexecdir}/fwupd/$f"
+            fi
+        done
+
+        # Install the generated fwupd.sh into /usr/bin
+        install -d ${D}${bindir}
+        install -m 0755 ${B}/fwupd.sh ${D}${bindir}/fwupd.sh
+
+        # Install usb-ctrl only when phosphor-misc-usb-ctrl is NOT present in image
+        if ${@bb.utils.contains('OBMC_IMAGE_EXTRA_INSTALL','phosphor-misc-usb-ctrl','false','true',d)}; then
+            install -m 0755 ${UNPACKDIR}/usb-ctrl ${D}${bindir}/usb-ctrl
         fi
-    done
 
-    # Install the generated fwupd.sh into /usr/bin
-    install -d ${D}${bindir}
-    install -m 0755 ${B}/fwupd.sh ${D}${bindir}/fwupd.sh
+        install -m 0755 ${UNPACKDIR}/applyonreset.sh ${D}${bindir}/applyonreset.sh
+        install -m 0755 ${UNPACKDIR}/clearboot.sh ${D}${bindir}/clearboot.sh
 
-    # Install usb-ctrl only when phosphor-misc-usb-ctrl is NOT present in image
-    if ${@bb.utils.contains('OBMC_IMAGE_EXTRA_INSTALL','phosphor-misc-usb-ctrl','false','true',d)}; then
-        install -m 0755 ${UNPACKDIR}/usb-ctrl ${D}${bindir}/usb-ctrl
+        # Run clearboot at the very end of shutdown/reboot, after services stop.
+        install -d ${D}${nonarch_base_libdir}/systemd/system-shutdown
+        install -m 0755 ${UNPACKDIR}/clearboot-system-shutdown \
+            ${D}${nonarch_base_libdir}/systemd/system-shutdown/clearboot
+
+        # systemd unit
+        install -d ${D}${systemd_system_unitdir}
+        install -m 0644 ${UNPACKDIR}/apply-onreset.service \
+            ${D}${systemd_system_unitdir}/apply-onreset.service
+        install -m 0755 ${UNPACKDIR}/get-bmc-section-version.sh ${D}${bindir}/get-bmc-section-version.sh
+
+    else
+
+        # Component scripts: install if present
+        for f in \
+            prepare-pldm.sh flash-pldm.sh cleanup-pldm.sh \
+            prepare-raid.sh flash-raid.sh cleanup-raid.sh \
+            prepare-nvme.sh flash-nvme.sh cleanup-nvme.sh
+        do
+            if [ -f "${UNPACKDIR}/$f" ]; then
+                install -m 0755 "${UNPACKDIR}/$f" "${D}${libexecdir}/fwupd/$f"
+            fi
+        done
+
+        # Install the generated fwupd_non_pfr.sh into /usr/bin
+        install -d ${D}${bindir}
+        install -m 0755 ${B}/fwupd_non_pfr.sh ${D}${bindir}/fwupd_non_pfr.sh
+
     fi
 
     install -m 0755 ${UNPACKDIR}/applyonreset.sh ${D}${bindir}/applyonreset.sh
@@ -102,6 +155,9 @@ do_install() {
     else
         install -m 0644 ${UNPACKDIR}/fwupd.json ${D}/etc/fwupd.json
     fi
+    install -d ${D}${sysconfdir}
+    install -m 0644 ${UNPACKDIR}/preserveBIOS.json \
+        ${D}${sysconfdir}/preserveBIOS.json
 
     # Run clearboot at the very end of shutdown/reboot, after services stop.
     install -d ${D}${nonarch_base_libdir}/systemd/system-shutdown
@@ -125,4 +181,6 @@ FILES:${PN} += " \
     ${systemd_system_unitdir}/apply-onreset.service \
     ${nonarch_base_libdir}/systemd/system-shutdown/clearboot \
     /etc/fwupd.json \
+    ${sysconfdir}/preserveBIOS.json \
+    ${bindir}/get-bmc-section-version.sh \
 "

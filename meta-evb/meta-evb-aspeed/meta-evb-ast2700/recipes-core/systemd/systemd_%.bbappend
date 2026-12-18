@@ -2,6 +2,7 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 
 SRC_URI:append = " \
 	file://40-hardware-watchdog.conf \
+        file://69559-coredump-make-pidfd-F-optional-on-kernels-without-F.patch \
 	"
 
 SRC_URI:append:ast-ufs = " \

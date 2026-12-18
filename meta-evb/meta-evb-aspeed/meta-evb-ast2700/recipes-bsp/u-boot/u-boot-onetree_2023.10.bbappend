@@ -30,10 +30,14 @@ DUAL_IMAGE_PATCHES = " file://0001-Fix-for-dual-image-hardware-failsafe-in-ast27
                      "
 SRC_URI:append:ast2700-default = "${@bb.utils.contains('IMAGE_FEATURES', 'onetree-dual-image', '${DUAL_IMAGE_PATCHES}', '', d)}"
 
+SRC_URI:append = " ${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-sw-emmc', ' file://0001-ast2700-sw-emmc-bootpart.patch', '', d)}"
+
 SRC_URI:append = " \
         file://dts-evb-ast2700/ \
         file://disable-kernel-fitimage-signature-verify-via-cptra.cfg \
         file://0001-Software-Secure-Boot-workaround.patch \
+        file://enable-UBoot-lms-secure-boot.cfg \
+        file://0004-Implement-the-verify-end-of-LMS-secure-boot.patch \
     "
 
 do_configure:append (){

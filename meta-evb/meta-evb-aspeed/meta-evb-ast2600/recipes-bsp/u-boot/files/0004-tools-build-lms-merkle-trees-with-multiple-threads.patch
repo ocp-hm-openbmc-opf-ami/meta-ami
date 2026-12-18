@@ -1,0 +1,243 @@
+From: OpenBMC AST2600 development <ast2600@localhost>
+Subject: [PATCH] tools: build LMS Merkle trees with multiple threads
+
+LMS signing rebuilds the whole Merkle tree on a single thread, which takes
+about a minute per signature for h15-w8.
+
+Use a pthread pool for tree generation (UBOOT_LMS_THREADS, default: online
+CPUs capped at 32). Signing logic is unchanged.
+
+Upstream-Status: Inappropriate [AST2600 LMS FIT signing integration]
+
+diff -ruN a/lib/lms/config.h b/lib/lms/config.h
+--- a/lib/lms/config.h	2026-11-13 12:42:44.019906453 +0800
++++ b/lib/lms/config.h	2026-11-13 12:42:44.020850415 +0800
+@@ -43,4 +43,7 @@
+  */
+ #define SECRET_MAX 4  /* Never use a seed more than 16 times */
+ 
++/* Split Merkle tree generation into work items for the thread pool. */
++#define DO_FLOATING_POINT 1
++
+ #endif /* CONFIG_H_ */
+diff -ruN a/lib/lms/hss_thread_pthread.c b/lib/lms/hss_thread_pthread.c
+--- a/lib/lms/hss_thread_pthread.c	1970-01-01 08:00:00.000000000 +0800
++++ b/lib/lms/hss_thread_pthread.c	2026-11-13 12:42:44.026171515 +0800
+@@ -0,0 +1,189 @@
++// SPDX-License-Identifier: MIT
++/*
++ * POSIX threads implementation of the hss_thread.h abstraction.
++ *
++ * Work items are queued and run by up to N worker threads; the main thread
++ * also drains the queue in hss_thread_done().  Any allocation or thread
++ * creation failure falls back to running the item on the calling thread,
++ * so correctness never depends on threads being available.
++ *
++ * The thread count is taken from the caller's hss_extra_info when it is
++ * positive.  Otherwise UBOOT_LMS_THREADS is used, or the number of online
++ * CPUs, capped at LMS_DEFAULT_MAX_THREADS.
++ */
++#include <pthread.h>
++#include <stddef.h>
++#include <stdlib.h>
++#include <string.h>
++#include <unistd.h>
++#include "hss_thread.h"
++#include "config.h"
++
++#define LMS_DEFAULT_MAX_THREADS 32
++#define LMS_ABSOLUTE_MAX_THREADS 256
++
++struct work_item {
++	struct work_item *next;
++	void (*function)(const void *detail, struct thread_collection *col);
++	/* detail follows, suitably aligned */
++	max_align_t detail[];
++};
++
++struct thread_collection {
++	pthread_mutex_t lock;		/* protects the queue and counters */
++	pthread_mutex_t write_lock;	/* hss_thread_before/after_write */
++	pthread_cond_t cond;
++	struct work_item *head, *tail;
++	unsigned max_threads, num_threads;
++	pthread_t threads[LMS_ABSOLUTE_MAX_THREADS];
++	int done;
++};
++
++static unsigned lms_thread_count(int requested)
++{
++	const char *env;
++	long n;
++
++	if (requested > 0) {
++		n = requested;
++	} else if ((env = getenv("UBOOT_LMS_THREADS")) && *env) {
++		n = strtol(env, NULL, 10);
++	} else {
++		n = sysconf(_SC_NPROCESSORS_ONLN);
++		if (n > LMS_DEFAULT_MAX_THREADS)
++			n = LMS_DEFAULT_MAX_THREADS;
++	}
++	if (n < 1)
++		n = 1;
++	if (n > LMS_ABSOLUTE_MAX_THREADS)
++		n = LMS_ABSOLUTE_MAX_THREADS;
++	return (unsigned)n;
++}
++
++static void *worker(void *arg)
++{
++	struct thread_collection *col = arg;
++	struct work_item *w;
++
++	pthread_mutex_lock(&col->lock);
++	for (;;) {
++		while (!col->head && !col->done)
++			pthread_cond_wait(&col->cond, &col->lock);
++		w = col->head;
++		if (!w)
++			break;	/* done and queue drained */
++		col->head = w->next;
++		if (!col->head)
++			col->tail = NULL;
++		pthread_mutex_unlock(&col->lock);
++		w->function(w->detail, col);
++		free(w);
++		pthread_mutex_lock(&col->lock);
++	}
++	pthread_mutex_unlock(&col->lock);
++	return NULL;
++}
++
++struct thread_collection *hss_thread_init(int num_threads)
++{
++	struct thread_collection *col;
++	unsigned n = lms_thread_count(num_threads);
++
++	/* One thread means the caller does all the work: no collection. */
++	if (n <= 1)
++		return NULL;
++	col = calloc(1, sizeof(*col));
++	if (!col)
++		return NULL;
++	if (pthread_mutex_init(&col->lock, NULL)) {
++		free(col);
++		return NULL;
++	}
++	if (pthread_mutex_init(&col->write_lock, NULL)) {
++		pthread_mutex_destroy(&col->lock);
++		free(col);
++		return NULL;
++	}
++	if (pthread_cond_init(&col->cond, NULL)) {
++		pthread_mutex_destroy(&col->write_lock);
++		pthread_mutex_destroy(&col->lock);
++		free(col);
++		return NULL;
++	}
++	/* The main thread also works in hss_thread_done(). */
++	col->max_threads = n - 1;
++	return col;
++}
++
++void hss_thread_issue_work(struct thread_collection *col,
++			   void (*function)(const void *detail,
++					    struct thread_collection *col),
++			   const void *detail, size_t size_detail_structure)
++{
++	struct work_item *w;
++
++	if (!col) {
++		function(detail, col);
++		return;
++	}
++	w = malloc(sizeof(*w) + size_detail_structure);
++	if (!w) {
++		function(detail, col);
++		return;
++	}
++	w->next = NULL;
++	w->function = function;
++	memcpy(w->detail, detail, size_detail_structure);
++
++	pthread_mutex_lock(&col->lock);
++	if (col->tail)
++		col->tail->next = w;
++	else
++		col->head = w;
++	col->tail = w;
++	/* Start workers lazily, up to the limit. */
++	if (col->num_threads < col->max_threads &&
++	    !pthread_create(&col->threads[col->num_threads], NULL, worker, col))
++		col->num_threads++;
++	pthread_cond_signal(&col->cond);
++	pthread_mutex_unlock(&col->lock);
++}
++
++void hss_thread_done(struct thread_collection *col)
++{
++	unsigned i;
++
++	if (!col)
++		return;
++	pthread_mutex_lock(&col->lock);
++	col->done = 1;
++	pthread_cond_broadcast(&col->cond);
++	pthread_mutex_unlock(&col->lock);
++
++	/* Help drain the queue; this also covers the zero-workers case. */
++	worker(col);
++
++	for (i = 0; i < col->num_threads; i++)
++		pthread_join(col->threads[i], NULL);
++	pthread_cond_destroy(&col->cond);
++	pthread_mutex_destroy(&col->write_lock);
++	pthread_mutex_destroy(&col->lock);
++	free(col);
++}
++
++void hss_thread_before_write(struct thread_collection *col)
++{
++	if (col)
++		pthread_mutex_lock(&col->write_lock);
++}
++
++void hss_thread_after_write(struct thread_collection *col)
++{
++	if (col)
++		pthread_mutex_unlock(&col->write_lock);
++}
++
++unsigned hss_thread_num_tracks(int num_threads)
++{
++	return lms_thread_count(num_threads);
++}
+diff -ruN a/tools/Makefile b/tools/Makefile
+--- a/tools/Makefile	2026-11-13 12:42:44.024314423 +0800
++++ b/tools/Makefile	2026-11-13 12:42:44.025237670 +0800
+@@ -87,7 +87,7 @@
+ ECDSA_OBJS-$(CONFIG_TOOLS_LIBCRYPTO) := $(addprefix generated/lib/ecdsa/, ecdsa-libcrypto.o)
+ 
+ LMS_OBJS-$(CONFIG_TOOLS_LIBCRYPTO) := $(addprefix generated/lib/lms/, \
+-	lms-verify.o lms-sign.o lms-file.o endian.o hash.o hss_common.o hss_thread_single.o \
++	lms-verify.o lms-sign.o lms-file.o endian.o hash.o hss_common.o hss_thread_pthread.o \
+ 	hss_verify.o hss_verify_inc.o hss_zeroize.o lm_common.o \
+ 	lm_ots_common.o lm_ots_verify.o lm_verify.o \
+ 	hss.o hss_alloc.o hss_aux.o hss_compute.o hss_derive.o hss_generate.o \
+@@ -98,6 +98,7 @@
+ endif
+ 
+ hostprogs-$(CONFIG_TOOLS_LIBCRYPTO) += lms_keygen
++HOSTLDLIBS_lms_keygen += -lpthread
+ lms_keygen-objs := lms_keygen.o $(LMS_OBJS-y) generated/lib/sha256.o generated/lib/sha256_common.o $(LIBFDT_OBJS)
+ 
+ AES_OBJS-$(CONFIG_TOOLS_LIBCRYPTO) := $(addprefix generated/lib/aes/, \
+@@ -206,6 +207,7 @@
+ 
+ HOSTCFLAGS_fit_image.o += -DMKIMAGE_DTC=\"$(CONFIG_MKIMAGE_DTC_PATH)\"
+ 
++HOSTLDLIBS_mkimage += -lpthread
+ HOSTLDLIBS_dumpimage := $(HOSTLDLIBS_mkimage)
+ HOSTLDLIBS_fit_info := $(HOSTLDLIBS_mkimage)
+ HOSTLDLIBS_fit_check_sign := $(HOSTLDLIBS_mkimage)

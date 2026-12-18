@@ -48,3 +48,13 @@ do_configure:append (){
     fi
 }
 
+# do_install_flash_layout_dtsi (dynamic-flash-layout.bbclass) runs between
+# do_configure and do_compile and writes the generated SPI-boot layout to
+# openbmc-flash-layout-ami-evb-64.dtsi, so the sw-emmc layout has to be
+# copied here to take effect.
+do_compile:prepend() {
+    if ${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-sw-emmc', 'true', 'false', d)}; then
+        cp ${UNPACKDIR}/dts-evb-ast2600/openbmc-flash-layout-ami-evb-sw-emmc.dtsi ${S}/arch/arm/boot/dts/aspeed/openbmc-flash-layout-ami-evb-64.dtsi
+    fi
+}
+

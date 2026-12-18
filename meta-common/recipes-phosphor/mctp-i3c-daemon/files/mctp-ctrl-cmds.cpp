@@ -409,7 +409,7 @@ int getMctpVersion(MctpDevice& device)
 int getEid(MctpDevice& device, uint8_t eid)
 {
     mctpPrInfo("Sending Get EID cmd");
-    uint8_t rxBuf[64];
+    uint8_t rxBuf[64] = {};
     size_t rxLen = sizeof(rxBuf);
     mctpCtrlCmdGetEid getEid;
     struct mctpCtrlRespGetEid getEidResp;
@@ -424,11 +424,6 @@ int getEid(MctpDevice& device, uint8_t eid)
         reinterpret_cast<uint8_t*>(&getEid), sizeof(getEid), rxBuf, &rxLen,
         device.hwAddr, sizeof(device.hwAddr), device.ifIndex, 5000);
 
-    if (eid == rxBuf[3]) // Check if the EID in response matches requested EID
-    {
-        return 1;        // EID matches, return success
-    }
-
     if (rc < 0)
     {
         mctpPrErr("%s: mctp_send_and_recv_extended failed", __func__);
@@ -438,6 +433,12 @@ int getEid(MctpDevice& device, uint8_t eid)
     if (rxLen == sizeof(struct mctpCtrlRespGetEid))
     {
         getEidResp = *(reinterpret_cast<struct mctpCtrlRespGetEid*>(rxBuf));
+
+        if (eid == getEidResp.eid) // Check if the EID in response matches
+                                   // requested EID
+        {
+            return 1;              // EID matches, return success
+        }
 
         if (extractEndpointType(getEidResp.eidType) ==
             MCTP_GETEID_ENDPOINT_TYPE_BUSOWNER_BRIDGE)

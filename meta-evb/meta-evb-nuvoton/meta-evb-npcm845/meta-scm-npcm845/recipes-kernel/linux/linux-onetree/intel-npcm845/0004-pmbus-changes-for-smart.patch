@@ -1,0 +1,69 @@
+From 1662751545e7a303b8e0f91ec81b93bbe3120843 Mon Sep 17 00:00:00 2001
+From: arjuncr <arjuncr@ami.com>
+Date: Sun, 16 Aug 2026 05:02:00 -0400
+Subject: [PATCH] pmbus changes for smart
+
+Upstream-Status: Inappropriate [Vendor/board specific change]
+
+---
+ drivers/hwmon/pmbus/pmbus.c | 24 +++++++++++++++++++++++-
+ 1 file changed, 23 insertions(+), 1 deletion(-)
+
+diff --git a/drivers/hwmon/pmbus/pmbus.c b/drivers/hwmon/pmbus/pmbus.c
+index ec40c5c59954..62d72ce05dd2 100644
+--- a/drivers/hwmon/pmbus/pmbus.c
++++ b/drivers/hwmon/pmbus/pmbus.c
+@@ -14,6 +14,7 @@
+ #include <linux/i2c.h>
+ #include <linux/pmbus.h>
+ #include "pmbus.h"
++#include "smart.h"
+ 
+ struct pmbus_device_info {
+ 	int pages;
+@@ -161,12 +162,20 @@ static int pmbus_identify(struct i2c_client *client,
+ 	return ret;
+ }
+ 
++#if IS_REACHABLE(CONFIG_SMART_MODULE)
++static void pmbus_smart_unregister(void *data)
++{
++	smart_unregister_psu(data);
++}
++#endif
++
+ static int pmbus_probe(struct i2c_client *client)
+ {
+ 	struct pmbus_driver_info *info;
+ 	struct pmbus_platform_data *pdata = NULL;
+ 	struct device *dev = &client->dev;
+ 	struct pmbus_device_info *device_info;
++	int ret;
+ 
+ 	info = devm_kzalloc(dev, sizeof(struct pmbus_driver_info), GFP_KERNEL);
+ 	if (!info)
+@@ -186,7 +195,20 @@ static int pmbus_probe(struct i2c_client *client)
+ 	info->identify = pmbus_identify;
+ 	dev->platform_data = pdata;
+ 
+-	return pmbus_do_probe(client, info);
++	ret = pmbus_do_probe(client, info);
++	if (ret)
++		return ret;
++
++#if IS_REACHABLE(CONFIG_SMART_MODULE)
++	/* smart may still be probing; -EPROBE_DEFER lets the core retry us later */
++	ret = smart_register_psu(dev);
++	if (ret)
++		return ret;
++
++	return devm_add_action_or_reset(dev, pmbus_smart_unregister, dev);
++#else
++	return 0;
++#endif
+ }
+ 
+ static const struct pmbus_device_info pmbus_info_one = {
+-- 
+2.34.1
+

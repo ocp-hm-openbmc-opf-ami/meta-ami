@@ -1,6 +1,7 @@
 SRC_URI:prepend = " \
         file://nv/0004-phosphorus-debug-collector-package-integration.patch \
 "
+
 SRC_URI:append = " \
         file://nv/Asset.interface.yaml \
         file://nv/Version.interface.yaml \
@@ -22,6 +23,7 @@ SRC_URI:append = " \
         file://nv/0017-Add-nsmd-dbus-interface-updates.patch \
         file://nv/0018-Add-nsmd-missing-dbus-interfaces-for-VRB-2605-12.patch \
         file://nv/0019-Add-missing-nsmd-dbus-interfaces.patch \
+        file://nv/0019b-Add-com-nvidia-Software-base-for-non-NVIDIA-gpgpu.patch \
         file://nv/0020-Adding-nsmd-related-changes-for-VRB2605.25.04-tag.patch \
         file://nv/0021-Fix-DOTAuthState-meson-install-directives.patch \
         file://nv/0022-Add-nsmd-required-dbus-interfaces-VRB-2608-09.03.patch \

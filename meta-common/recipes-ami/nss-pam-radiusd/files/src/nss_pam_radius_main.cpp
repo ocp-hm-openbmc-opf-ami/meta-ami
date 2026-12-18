@@ -3,25 +3,36 @@ extern "C"
 #include "pam_helper.h"
 }
 
+#include <arpa/inet.h>
 #include <errno.h>
+#include <netdb.h>
+#include <netinet/in.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <unistd.h>
 
+#include <Encryption.hpp>
 #include <boost/asio/io_context.hpp>
 #include <boost/asio/steady_timer.hpp>
 #include <boost/container/flat_map.hpp>
 #include <nlohmann/json.hpp>
 #include <sdbusplus/asio/object_server.hpp>
 #include <sdbusplus/message.hpp>
+#include <stdplus/net/addr/ip.hpp>
+#include <stdplus/numeric/endian.hpp>
+#include <stdplus/numeric/str.hpp>
+#include <stdplus/str/conv.hpp>
 
 #include <algorithm>
+#include <cstdint>
 #include <fstream>
 #include <iostream>
+#include <optional>
+#include <regex>
+#include <stdexcept>
 #include <string>
 #include <vector>
-#include <Encryption.hpp>
 using json = nlohmann::json;
 
 #define TRUE 1
@@ -30,8 +41,8 @@ using json = nlohmann::json;
 #define RADIUSCLIENTCONF "/etc/radiusclient/radiusclient.conf"
 #define RADIUSSERVERCONF "/etc/radiusclient/servers"
 #define RADIUSJSONCONF "/var/lib/radius-configuration.json"
-#define RADIUS_UPDATE_PASSWORD   0
-#define RADIUS_UPDATE_IP         1
+#define RADIUS_UPDATE_PASSWORD 0
+#define RADIUS_UPDATE_IP 1
 
 static constexpr const char* radiusService =
     "xyz.openbmc_project.Radius.Config";
@@ -47,8 +58,9 @@ static constexpr const char* radiusRoleIntf =
 constexpr const char* priv_admin = "priv-admin";
 constexpr const char* priv_operator = "priv-operator";
 constexpr const char* priv_user = "priv-user";
+constexpr const char* priv_noaccess = "priv-noaccess";
 static const std::vector<std::string> privilege_list = {
-    priv_admin, priv_operator, priv_user};
+    priv_admin, priv_operator, priv_user, priv_noaccess};
 
 std::vector<std::string> vec = {"authserver", "acctserver"};
 bool readWrite = 0;
@@ -153,7 +165,7 @@ void updateServerFile(const std::string& filename, int IpOrPassword,
     if (!outfile)
     {
         std::cerr << "Error opening file for writing!" << std::endl;
-	infile.close();
+        infile.close();
         return;
     }
     while (std::getline(infile, currentLine))
@@ -178,8 +190,8 @@ void updateServerFile(const std::string& filename, int IpOrPassword,
     char* token = strtok((char*)Buffer.c_str(), "\t");
     if (IpOrPassword == 0)
     {
-	EncryptedPswd=encryptString(src);
-	outfile << token << "\t" << EncryptedPswd;
+        EncryptedPswd = encryptString(src);
+        outfile << token << "\t" << EncryptedPswd;
     }
     else
     {
@@ -197,6 +209,171 @@ void updateServerFile(const std::string& filename, int IpOrPassword,
     }
 
     return;
+}
+
+namespace ip_util
+{
+
+enum class Type
+{
+    GATEWAY4_ADDRESS,
+    GATEWAY6_ADDRESS,
+    IP4_ADDRESS,
+    IP6_ADDRESS,
+    SUBNETMASK
+};
+
+inline bool in6AddrIetfProtocolAssignment(in6_addr* addr)
+{
+    return (ntohl(addr->__in6_u.__u6_addr32[0]) >= 0x20010000 &&
+            ntohl(addr->__in6_u.__u6_addr32[0]) <= 0x200101ff);
+}
+
+inline bool in6AddrDoc(in6_addr* addr)
+{
+    return ntohl(addr->__in6_u.__u6_addr32[0]) == 0x20010db8;
+}
+
+static void isValidIPv6Addr(in6_addr* addr, Type type)
+{
+    std::string strType{"Gateway"};
+    if (type == Type::IP6_ADDRESS)
+    {
+        strType = "IPv6";
+        if (in6AddrIetfProtocolAssignment(addr))
+        {
+            throw std::invalid_argument(
+                strType + " address is IETF Protocol Assignments.");
+        }
+        else if (in6AddrDoc(addr))
+        {
+            throw std::invalid_argument(strType + " address is Documentation.");
+        }
+        else if (IN6_IS_ADDR_LINKLOCAL(addr))
+        {
+            throw std::invalid_argument(strType + " address is Link-local.");
+        }
+    }
+
+    if (IN6_IS_ADDR_LOOPBACK(addr))
+    {
+        throw std::invalid_argument(strType + " is Loopback.");
+    }
+    else if (IN6_IS_ADDR_MULTICAST(addr))
+    {
+        throw std::invalid_argument(strType + " is Multicast.");
+    }
+    else if (IN6_IS_ADDR_SITELOCAL(addr))
+    {
+        throw std::invalid_argument(strType + " is Sitelocal.");
+    }
+    else if (IN6_IS_ADDR_V4MAPPED(addr))
+    {
+        throw std::invalid_argument(strType + " is V4Mapped.");
+    }
+    else if (IN6_IS_ADDR_UNSPECIFIED(addr))
+    {
+        throw std::invalid_argument(strType + " is Unspecified.");
+    }
+}
+
+inline bool validateIPv6address(std::string addr, Type type)
+{
+    try
+    {
+        std::optional<stdplus::InAnyAddr> Addrs;
+        Addrs.emplace(stdplus::fromStr<stdplus::In6Addr>(addr));
+        isValidIPv6Addr(reinterpret_cast<in6_addr*>(&Addrs.value()), type);
+        return true;
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << "validateIPv6address IP : " << addr
+                  << " is Invalid & Error Returned is : " << e.what()
+                  << std::endl;
+        return false;
+    }
+}
+
+inline bool isValidIPv4Address(in_addr* addr, Type type)
+{
+    uint8_t ip[4];
+    in_addr_t tmp = stdplus::ntoh(addr->s_addr);
+    for (int i = 0; i < 4; i++)
+    {
+        ip[i] = (tmp >> (8 * (3 - i))) & 0xFF;
+    }
+    if (type == Type::GATEWAY4_ADDRESS)
+    {
+        if (ip[0] == 0)
+        {
+            // Gateway starts with 0
+            return false;
+        }
+    }
+    else if (type == Type::IP4_ADDRESS || type == Type::SUBNETMASK)
+    {
+        if (ip[0] == 0 && ip[1] == 0 && ip[2] == 0 && ip[3] == 0)
+        {
+            // IPv4 address is 0.0.0.0
+            return false;
+        }
+    }
+    return true;
+}
+
+inline bool isValidIPv4Addr(std::string addr, Type type)
+{
+    try
+    {
+        std::optional<stdplus::InAnyAddr> Addrs;
+        Addrs.emplace(stdplus::fromStr<stdplus::In4Addr>(addr));
+        bool ValidIPv4Addrflag = isValidIPv4Address(
+            reinterpret_cast<in_addr*>((&Addrs.value())), type);
+        return ValidIPv4Addrflag;
+    }
+    catch (const std::exception& e)
+    {
+        std::cerr << "isValidIPv4Addr IP : " << addr
+                  << " is Invalid & Error Returned is : " << e.what()
+                  << std::endl;
+        return false;
+    }
+}
+
+inline bool isDomainnameValid(const std::string& domainname)
+{
+    // Can have Multiple Sub Domains
+    // Top Level Domain is mandatory and max length is 63 characters, although
+    // most are around 2-3 characters. Can have only alphabetical characters.
+    // For Top Level Domain, we have limited max length and min length as 6 and
+    // 2 respectively. Need to have at least one Sub Domain, apart from the Top
+    // Level Domain(TLD) Each Sub Domain(label) can have up to 63 characters.
+    // Each Sub Domain(label) can have alphanumeric characters, cannot start or
+    // end with hyphens, need to have a trailing dot after each subdomain.
+    const static std::regex pattern(
+        "^([a-zA-Z0-9]([a-zA-Z0-9\\-]{0,61}[a-zA-Z0-9])?\\.)+([a-zA-Z]{2,6})$");
+
+    return std::regex_match(domainname, pattern);
+}
+
+} // namespace ip_util
+
+// A domain name is at most 253 characters (RFC 1035), which is also far more
+// than any IPv4 or IPv6 address needs. The limit keeps a very long value away
+// from the domain name regex, which can overflow the stack on long input.
+static constexpr size_t maxRadiusIPLength = 253;
+
+static bool isValidRadiusIP(const std::string& value)
+{
+    if (value.size() > maxRadiusIPLength)
+    {
+        return false;
+    }
+
+    return ip_util::isValidIPv4Addr(value, ip_util::Type::IP4_ADDRESS) ||
+           ip_util::validateIPv6address(value, ip_util::Type::IP6_ADDRESS) ||
+           ip_util::isDomainnameValid(value);
 }
 
 bool isPortInUse(int port)
@@ -248,13 +425,13 @@ void updateJsonField(const std::string& filename, const std::string& section,
         {
             std::cout << "parsePefConf: Error parsing PEF config file"
                       << std::endl;
-	    inFile.close();
+            inFile.close();
             return;
         }
         catch (std::out_of_range& e)
         {
             std::cout << "parsePefConf: Error invalid type" << std::endl;
-	    inFile.close();
+            inFile.close();
             return;
         }
         inFile.close();
@@ -449,18 +626,22 @@ int main()
             "IP", ip,
             [&ip, &oldstring,
              &newstring](const std::string& requested, std::string& resp) {
+                if (!isValidRadiusIP(requested))
+                {
+                    return 0;
+                }
                 newstring = requested;
                 updateServerFile(RADIUSSERVERCONF, RADIUS_UPDATE_IP, newstring);
                 updateJsonField(RADIUSJSONCONF, "RadiusConfig", "IP",
                                 requested);
-		addrinfo hints{}, *res = nullptr;
-		hints.ai_family = AF_UNSPEC;
-		if (getaddrinfo(newstring.c_str(), nullptr, &hints, &res) == 0)
-		{
-		if (res->ai_family == AF_INET6)
-		newstring = "[" + newstring + "]";
-		freeaddrinfo(res);
-		}
+                addrinfo hints{}, *res = nullptr;
+                hints.ai_family = AF_UNSPEC;
+                if (getaddrinfo(newstring.c_str(), nullptr, &hints, &res) == 0)
+                {
+                    if (res->ai_family == AF_INET6)
+                        newstring = "[" + newstring + "]";
+                    freeaddrinfo(res);
+                }
                 updateConfFile(RADIUSCLIENTCONF, vec, newstring, 0);
                 resp = requested;
                 return 1;
@@ -470,7 +651,8 @@ int main()
             [&password, &oldstring,
              &newstring](const std::string& requested, std::string& resp) {
                 newstring = requested;
-                updateServerFile(RADIUSSERVERCONF, RADIUS_UPDATE_PASSWORD, newstring);
+                updateServerFile(RADIUSSERVERCONF, RADIUS_UPDATE_PASSWORD,
+                                 newstring);
                 return 1;
             });
         radIface->register_property(
@@ -572,12 +754,12 @@ int main()
                         {
                             printf("%s :User already present in the queue\n",
                                    __FILE__);
-                            memcpy((char*)&res.usr, (char*)&pusr_head,
-                                   sizeof(pamusr_t));
                             if (pusr_head->priv != req.usr.priv)
                             {
                                 pusr_head->priv = req.usr.priv;
                             }
+                            memcpy((char*)&res.usr, (char*)&pusr_head,
+                                   sizeof(pamusr_t));
                             user_found = 1;
                             break;
                         }
@@ -596,6 +778,7 @@ int main()
                         }
                         u->priv = req.usr.priv;
                         u->uid = tblinfo[req.pt].uid++;
+                        memcpy((char*)&res.usr, (char*)u, sizeof(pamusr_t));
                         tblinfo[req.pt].index++;
 
                         if ((tblinfo[req.pt].uid - 1) ==
@@ -609,6 +792,8 @@ int main()
                         }
                     }
                     res.ret = PAM_USER_ADDED_SUCCESSFULLY;
+                    res.checksum = 0;
+                    res.checksum = calculate_checksum(&res);
                     post_pam_userinfo(&res, req.srcq);
                     /* This function is used to call whenever user added in any
                      * table.*
@@ -668,6 +853,8 @@ int main()
                         }
                         j = (j == (NUM_OF_PAM_USERS - 1)) ? 0 : (j + 1);
                     }
+                    res.checksum = 0;
+                    res.checksum = calculate_checksum(&res);
                     post_pam_userinfo(&res, req.srcq);
                 }
                 break;

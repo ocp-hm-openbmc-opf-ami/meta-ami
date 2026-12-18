@@ -359,7 +359,7 @@ void handleMctpControlCommand(const boost::system::error_code& ec)
     uint8_t* rxbuf = nullptr;
     int ret, sendLen = -1;
     int entries_count = 0;
-    char buffer[128];
+    char buffer[128] = {0};
     char ownUuid[32] = {0x80, 0x00, 0x86, 0x00, 0x04, 0x00, 0x00, 0x40,
                         0x80, 0x00, 0x01, 0x00, 0x00, 0x00, 0x00, 0x00};
 
@@ -475,7 +475,7 @@ void handleMctpControlCommand(const boost::system::error_code& ec)
                 }
 
                 /// @brief Handle get EID message
-                struct mctpCtrlRespGetEid resp;
+                struct mctpCtrlRespGetEid resp = {};
                 mctpFillRespHdr(resp.ctrlHdr, rxbuf[0] & ~0x80,
                                 MCTP_CMD_GET_EID);
                 resp.completionCode = MCTP_CTRL_CC_SUCCESS;
@@ -675,22 +675,53 @@ void handleMctpControlCommand(const boost::system::error_code& ec)
                         __func__);
                     goto cleanup;
                 }
-                /// @brief Handle allocate EID pool message
-                eidPoolStartEid = rxbuf[4];
-                PstartEid = eidPoolStartEid;
-                eidPoolsize = rxbuf[3];
-                eidPoolAssigned = true;
-                mctpPrInfo("EID pool assigned: 0x%02X", eidPoolStartEid);
 
-                struct mctpCtrlRespAllocEid resp;
+                /// @brief Per DSP0236, only the bus owner may allocate an
+                /// EID pool. Reject the request if its source EID does not
+                /// match the registered (primary) BusOwner device.
+                bool fromBusOwner = false;
+                for (auto& device : deviceRegistry.devices)
+                {
+                    if (device.role == "BusOwner" &&
+                        !device.isSecondaryBusOwner &&
+                        device.eid == srcAddr.smctp_base.smctp_addr.s_addr)
+                    {
+                        fromBusOwner = true;
+                        break;
+                    }
+                }
+
+                struct mctpCtrlRespAllocEid resp = {};
                 resp.ctrlHdr.rqDgramInst = rxbuf[0] & ~(0x80); // Instance ID
                 resp.ctrlHdr.commandCode =
                     MCTP_CMD_ALLOC_POOL_ID;                    // Command code
                 resp.completionCode = MCTP_CTRL_CC_SUCCESS; // Completion code
-                resp.allocStatus =
-                    MCTP_ALLOC_EID_ACCEPTED; // Allocation accepted
-                resp.eidPoolSize = rxbuf[3]; // EID pool size
-                resp.eidStart = rxbuf[4];    // Starting EID
+
+                if (!fromBusOwner)
+                {
+                    mctpPrErr(
+                        "%s: Rejecting MCTP_CMD_ALLOC_POOL_ID from unrecognized source EID:0x%02X",
+                        __func__, srcAddr.smctp_base.smctp_addr.s_addr);
+                    resp.allocStatus =
+                        MCTP_ALLOC_EID_REJECTED; // Allocation rejected
+                    resp.eidPoolSize = 0;
+                    resp.eidStart = 0;
+                }
+                else
+                {
+                    /// @brief Handle allocate EID pool message
+                    eidPoolStartEid = rxbuf[4];
+                    PstartEid = eidPoolStartEid;
+                    eidPoolsize = rxbuf[3];
+                    eidPoolAssigned = true;
+                    mctpPrInfo("EID pool assigned: 0x%02X", eidPoolStartEid);
+
+                    resp.allocStatus =
+                        MCTP_ALLOC_EID_ACCEPTED; // Allocation accepted
+                    resp.eidPoolSize = rxbuf[3]; // EID pool size
+                    resp.eidStart = rxbuf[4];    // Starting EID
+                }
+
                 memcpy(buffer, &resp, sizeof(mctpCtrlRespAllocEid));
                 len = sizeof(mctpCtrlRespAllocEid);
                 break;
@@ -873,8 +904,30 @@ void handleMctpControlCommand(const boost::system::error_code& ec)
             {
                 mctpPrErr("%s: Unknown command received: %d", __func__,
                           cmdCode);
+
+                /// Only requests get an error reply; answering a response
+                /// could make two endpoints reply to each other in a loop
+                if (!(rxbuf[0] & MCTP_CTRL_HDR_FLAG_REQUEST))
+                {
+                    goto cleanup;
+                }
+
+                /// Reply with a fixed-size error response; the request length
+                /// must not be used since no payload is built for it
+                struct mctpCtrlResp resp = {};
+                mctpFillRespHdr(resp.hdr, rxbuf[0] & ~0x80, cmdCode);
+                resp.completionCode = MCTP_CTRL_CC_ERROR_UNSUPPORTED_CMD;
+                len = sizeof(resp.hdr) + sizeof(resp.completionCode);
+                memcpy(buffer, &resp, len);
                 break;
             }
+        }
+
+        /// Never send more than the response buffer holds
+        if (len == 0 || len > sizeof(buffer))
+        {
+            mctpPrErr("%s: Invalid response length %zu", __func__, len);
+            goto cleanup;
         }
 
         /// Clear the tag-owner bit but keep the tag value for the reply

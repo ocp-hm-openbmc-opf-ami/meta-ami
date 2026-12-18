@@ -1,0 +1,212 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: Leon Lin (林彥廷) <leonlin@ami.com>
+Date: Fri, 18 Sep 2026 04:56:00 +0800
+Subject: [PATCH] openssllib: stop leaking TMPDIR build paths into
+ libspdm_crypto_pqc.a
+
+Yocto's do_package_qa "buildpaths" check fails for libspdm-staticdev:
+
+    ERROR: libspdm-1.0-r1 do_package_qa: QA Issue: File
+    /usr/lib/libspdm_crypto_pqc.a in package libspdm-staticdev contains
+    reference to TMPDIR [buildpaths]
+    ERROR: libspdm-1.0-r1 do_package_qa: Fatal QA errors were found,
+    failing task.
+
+Two independent things leak this project's absolute TMPDIR/WORKDIR build
+path into the vendored, statically-linked OpenSSL archive that gets
+installed (renamed) as libspdm_crypto_pqc.a:
+
+1. os_stub/openssllib/CMakeLists.txt (patched by 0009 for cross-compile
+   support) configures the vendored OpenSSL build with:
+
+       --prefix=${OPENSSL_INSTALL_DIR}
+       --openssldir=${OPENSSL_INSTALL_DIR}/ssl
+
+   where OPENSSL_INSTALL_DIR is ${CMAKE_CURRENT_BINARY_DIR}/openssl-install,
+   an absolute path rooted under TMPDIR. These two Configure options are
+   not merely "where make install copies files to" -- OpenSSL's build
+   bakes them in as literal C string constants inside the compiled
+   objects (default cert-store directory, engines dir, modules dir,
+   etc.). Confirmed via `strings` on the built archive: it contained
+   paths like ".../libspdm/1.0/build/os_stub/openssllib/openssl-install
+   /ssl/cert.pem".
+
+2. Independently of (1), OpenSSL's own build additionally captures the
+   *literal* "$(CC) $(LIB_CFLAGS) $(CPPFLAGS_Q)" invocation string (via
+   util/mkbuildinf.pl) into a generated crypto/buildinf.h, compiled in
+   as a versioned "compiler: ..." banner (crypto/info.c, used by
+   OpenSSL_version()/-showcerts diagnostics). Since LIB_CFLAGS includes
+   the real --sysroot/-ffile-prefix-map flags this project's toolchain
+   requires to actually cross-compile OpenSSL (added by patch 0009),
+   that banner also leaks the same absolute TMPDIR path, confirmed via
+   `strings` showing the full "compiler: arm-openbmc-linux-gnueabi-gcc
+   ... --sysroot=<TMPDIR>/recipe-sysroot ..." command line baked into
+   the archive.
+
+This vendored OpenSSL is purely a private, statically-linked build
+dependency of libspdm (no-engine, no-tests, no-shared): it is never
+installed as a real system OpenSSL, libspdm does not perform any OpenSSL
+config-file/cert-store lookups through it, and it never calls
+OpenSSL_version()/-showcerts. So the actual value of --prefix/
+--openssldir and of the compiled-in build-info banner are functionally
+irrelevant here -- only that neither may embed the build machine's
+directory layout.
+
+Fix:
+ - Configure OpenSSL with a fixed, logical, non-TMPDIR prefix/openssldir
+   (/usr, /usr/lib/ssl) instead of the physical build path, and redirect
+   the physical `make install_sw` output back into OPENSSL_INSTALL_DIR
+   via the standard DESTDIR mechanism, so every other physical
+   include/lib path this file already relies on (OPENSSL_LIB_DIR, the
+   include dir handed to target_include_directories(), and
+   IMPORTED_LOCATION) continues to resolve correctly -- just one
+   directory level deeper, under the fixed logical prefix.
+ - Before the real build, pre-generate crypto/buildinf.h with a short,
+   sanitized LIB_CFLAGS/CPPFLAGS_Q override. crypto/buildinf.h's only
+   declared Makefile prerequisite is util/mkbuildinf.pl itself (which
+   never changes during this build), so once generated with sanitized
+   flags it is already up to date and the subsequent real `make` will
+   not regenerate/overwrite it with the leaking flags.
+
+Verified via `bitbake libspdm -c cleansstate && bitbake libspdm` for the
+armv7ahf-vfpv4d16-openbmc-linux-gnueabi target: do_compile, do_install,
+do_package, and do_package_qa now all succeed end-to-end, and `strings`
+on the resulting libspdm_crypto_pqc.a no longer contains any
+TMPDIR/WORKDIR substring.
+
+Upstream-Status: Inappropriate [AMI specific change]
+
+---
+ os_stub/openssllib/CMakeLists.txt | 72 +++++++++++++++++++++++++++++++++-----
+ 1 file changed, 62 insertions(+), 10 deletions(-)
+
+diff --git a/os_stub/openssllib/CMakeLists.txt b/os_stub/openssllib/CMakeLists.txt
+index 740c4886..dd186bf4 100644
+--- a/os_stub/openssllib/CMakeLists.txt
++++ b/os_stub/openssllib/CMakeLists.txt
+@@ -83,11 +83,32 @@ else()
+     message(STATUS "Building OpenSSL as shared library (TOOLCHAIN=${TOOLCHAIN})")
+ endif()
+ 
++# AMI/OpenBMC fix: --prefix/--openssldir are not merely install-copy
++# destinations -- OpenSSL's Configure/Makefile bake them in as literal
++# string constants inside the compiled objects (default cert-store
++# location, engines dir, modules dir, etc.), so whatever absolute path is
++# passed here ends up embedded verbatim in libcrypto.a. Passing the real
++# OPENSSL_INSTALL_DIR (which lives under this project's TMPDIR-rooted
++# build tree), as upstream does, therefore leaks the build machine's
++# directory layout into the final libspdm_crypto_pqc.a archive and fails
++# Yocto's do_package_qa "buildpaths" check ("File ... contains reference
++# to TMPDIR"). This vendored OpenSSL build is purely a private static
++# dependency of libspdm (no-engine, no-tests, never installed or loaded as
++# a real system OpenSSL, no config-file lookups performed by libspdm
++# itself), so the *value* of these compiled-in paths is irrelevant at
++# runtime -- only that they don't leak the build path. Use a fixed,
++# non-TMPDIR logical prefix for Configure instead, and separately redirect
++# the physical `make install_sw` output back into OPENSSL_INSTALL_DIR via
++# DESTDIR (see OPENSSL_INSTALL_CMD below) so every other physical
++# include/lib path reference in this file keeps working unchanged.
++set(OPENSSL_LOGICAL_PREFIX "/usr")
++set(OPENSSL_LOGICAL_OPENSSLDIR "/usr/lib/ssl")
++
+ set(OPENSSL_CONFIGURE_OPTIONS
+     ${OPENSSL_SHARED_OPTION} no-ssl no-tls no-dtls no-tests
+     no-threads no-engine no-capieng no-zlib no-legacy
+-    --prefix=${OPENSSL_INSTALL_DIR}
+-    --openssldir=${OPENSSL_INSTALL_DIR}/ssl
++    --prefix=${OPENSSL_LOGICAL_PREFIX}
++    --openssldir=${OPENSSL_LOGICAL_OPENSSLDIR}
+ )
+ 
+ set(OPENSSL_CC ${CMAKE_C_COMPILER})
+@@ -155,10 +176,15 @@ endif()
+ # non-fatal warnings for the OpenSSL sub-build only.
+ set(OPENSSL_CFLAGS "${OPENSSL_CFLAGS} -Wno-error=implicit-function-declaration -Wno-error=int-conversion -Wno-error=incompatible-pointer-types")
+ 
+-    set(OPENSSL_LIB_DIR "${OPENSSL_INSTALL_DIR}/lib")
++    # Physical files still land under OPENSSL_INSTALL_DIR (via the DESTDIR
++    # redirection below), just nested one level deeper under the fixed
++    # logical prefix set above (e.g. ${OPENSSL_INSTALL_DIR}/usr/lib instead
++    # of ${OPENSSL_INSTALL_DIR}/lib), since DESTDIR is prepended verbatim
++    # to the --prefix-relative install paths by OpenSSL's install_sw target.
++    set(OPENSSL_LIB_DIR "${OPENSSL_INSTALL_DIR}${OPENSSL_LOGICAL_PREFIX}/lib")
+ list(APPEND OPENSSL_CONFIGURE_OPTIONS --libdir=lib)
+ 
+-file(MAKE_DIRECTORY ${OPENSSL_INSTALL_DIR}/include)
++file(MAKE_DIRECTORY ${OPENSSL_INSTALL_DIR}${OPENSSL_LOGICAL_PREFIX}/include)
+ file(MAKE_DIRECTORY ${OPENSSL_LIB_DIR})
+ 
+ # $(MAKE) lets OpenSSL's make share the enclosing build's jobs; a literal make runs serially.
+@@ -189,7 +215,7 @@ if(CMAKE_SYSTEM_NAME MATCHES "Windows")
+ 
+     if(NOT MSVC)
+         set(OPENSSL_BUILD_CMD ${OPENSSL_MAKE})
+-        set(OPENSSL_INSTALL_CMD ${OPENSSL_MAKE} install_sw)
++        set(OPENSSL_INSTALL_CMD ${OPENSSL_MAKE} install_sw DESTDIR=${OPENSSL_INSTALL_DIR})
+         if(OPENSSL_LIBRARY_TYPE STREQUAL "SHARED")
+             set(OPENSSL_LIB_FILE "${CMAKE_CURRENT_BINARY_DIR}/openssl-build/src/openssl_external-build/libcrypto-3${OPENSSL_DLL_ARCH_SUFFIX}.dll")
+             set(OPENSSL_IMPLIB_FILE "${OPENSSL_LIB_DIR}/libcrypto.dll.a")
+@@ -201,10 +227,10 @@ if(CMAKE_SYSTEM_NAME MATCHES "Windows")
+         # nmake uses /j option (not -j) for parallel builds
+         if(DEFINED CMAKE_BUILD_PARALLEL_LEVEL AND CMAKE_BUILD_PARALLEL_LEVEL)
+             set(OPENSSL_BUILD_CMD nmake /j${CMAKE_BUILD_PARALLEL_LEVEL})
+-            set(OPENSSL_INSTALL_CMD nmake /j${CMAKE_BUILD_PARALLEL_LEVEL} install_sw)
++            set(OPENSSL_INSTALL_CMD nmake /j${CMAKE_BUILD_PARALLEL_LEVEL} install_sw DESTDIR=${OPENSSL_INSTALL_DIR})
+         else()
+         set(OPENSSL_BUILD_CMD nmake)
+-        set(OPENSSL_INSTALL_CMD nmake install_sw)
++        set(OPENSSL_INSTALL_CMD nmake install_sw DESTDIR=${OPENSSL_INSTALL_DIR})
+         endif()
+         if(OPENSSL_LIBRARY_TYPE STREQUAL "SHARED")
+             set(OPENSSL_LIB_FILE "${OPENSSL_LIB_DIR}/libcrypto.lib")
+@@ -223,8 +249,39 @@ else()
+             CC='${OPENSSL_CC}' CFLAGS='${OPENSSL_CFLAGS}' \
+             ${OPENSSL_CONFIGURE_SCRIPT} ${OPENSSL_ARCH} ${OPENSSL_CONFIGURE_OPTIONS_STR}"
+     )
+-    set(OPENSSL_BUILD_CMD ${OPENSSL_MAKE})
+-    set(OPENSSL_INSTALL_CMD ${OPENSSL_MAKE} install_sw)
++    # AMI/OpenBMC fix: independently of --prefix/--openssldir (fixed
++    # above), OpenSSL's own build additionally captures the *literal*
++    # "$(CC) $(LIB_CFLAGS) $(CPPFLAGS_Q)" invocation string (via
++    # util/mkbuildinf.pl) into crypto/buildinf.h, which gets compiled in
++    # as a versioned "compiler: ..." banner (crypto/info.c, used by
++    # OpenSSL_version()/-showcerts diagnostics). $(CC) itself is
++    # ${OPENSSL_CC} (== CMAKE_C_COMPILER), which OE's CMAKE_TOOLCHAIN_FILE
++    # sets to the full, absolute, TMPDIR-rooted cross-compiler path, and
++    # LIB_CFLAGS includes the real --sysroot/-ffile-prefix-map flags
++    # needed to actually cross-compile OpenSSL (see OPENSSL_CFLAGS
++    # derivation above); either one alone is enough to leak this
++    # project's absolute TMPDIR build path into the final
++    # libspdm_crypto_pqc.a archive, separately from --prefix/
++    # --openssldir, and independently fail do_package_qa's buildpaths
++    # check. This banner is purely informational (libspdm never calls
++    # OpenSSL_version()/-showcerts through this vendored, statically
++    # linked, internal-only OpenSSL build), so pre-generate
++    # crypto/buildinf.h with a short, sanitized CC/LIB_CFLAGS/CPPFLAGS_Q
++    # override *before* running the real build: crypto/buildinf.h's only
++    # declared Makefile prerequisite is util/mkbuildinf.pl itself (which
++    # never changes during this build), so once generated it is already
++    # up to date and the subsequent real build will not regenerate/
++    # overwrite it with the leaking flags. CC is sanitized down to just
++    # the compiler's basename (not a full, resolvable path), which is
++    # fine here since the banner is never looked up/executed.
++    get_filename_component(OPENSSL_CC_BASENAME "${OPENSSL_CC}" NAME)
++    set(OPENSSL_BUILD_CMD
++        bash -c "set -e && \
++            cd ${CMAKE_CURRENT_BINARY_DIR}/openssl-build/src/openssl_external-build && \
++            ${OPENSSL_MAKE} CC='${OPENSSL_CC_BASENAME}' LIB_CFLAGS='-fPIC -O2' CPPFLAGS_Q='' crypto/buildinf.h && \
++            ${OPENSSL_MAKE}"
++    )
++    set(OPENSSL_INSTALL_CMD ${OPENSSL_MAKE} install_sw DESTDIR=${OPENSSL_INSTALL_DIR})
+     if(OPENSSL_LIBRARY_TYPE STREQUAL "SHARED")
+         if(CMAKE_SYSTEM_NAME MATCHES "Darwin")
+             set(OPENSSL_LIB_FILE "${OPENSSL_LIB_DIR}/libcrypto.3.dylib")
+@@ -281,7 +338,7 @@ add_dependencies(openssllib openssl_external)
+ 
+ target_include_directories(openssllib
+     INTERFACE
+-        ${OPENSSL_INSTALL_DIR}/include
++        ${OPENSSL_INSTALL_DIR}${OPENSSL_LOGICAL_PREFIX}/include
+ )
+ 
+ # Ensure OpenSSL include directory takes precedence over system paths

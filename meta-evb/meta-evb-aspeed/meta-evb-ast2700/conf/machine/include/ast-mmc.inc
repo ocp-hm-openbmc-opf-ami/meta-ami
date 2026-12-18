@@ -1,5 +1,7 @@
 MACHINE_FEATURES:append = " ast-mmc"
 MACHINEOVERRIDES .= ":ast-mmc"
+DISTRO_FEATURES:append:ast-mmc = " phosphor-mmc"
+WKS_FILE = "ast2700-sw-emmc.wks.in"
 
 # This IMAGE_OVERHEAD_FACTOR allows for a percentage overage of the actual
 # image size rather than a fixed extra space, this is space needed for

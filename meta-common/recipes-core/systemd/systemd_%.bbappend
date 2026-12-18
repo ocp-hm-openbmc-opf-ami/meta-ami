@@ -10,6 +10,8 @@ SRC_URI += "file://0001-Support-DHCPv6-Transmission-Retransmission-Timing-Parame
             file://0006-Fixed-the-timeSync-preserve-settings-when-NTP-is-disabled.patch \
         file://0005-Fix-to-reduce-systemd-networkd-wait-online.service-t.patch \
         file://0007-Handle-NTPSec-mode-separately-in-timedated-persist.patch \
+        file://0008-Log-SEL-timestamp-clock-sync-pairs.patch \
+        file://0009-Persist-timezone-set-via-timedatectl-across-restart.patch \
         file://journald.conf \
 	file://CVE-2026-40226.patch \
         file://serial-getty-nolimit.conf \

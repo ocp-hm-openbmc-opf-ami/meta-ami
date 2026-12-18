@@ -5,6 +5,9 @@
 #include "async_resp.hpp"
 #include "dbus_utility.hpp"
 #include "error_messages.hpp"
+#ifdef ONETREE_RTP
+#include "ext/include/utils/redfish_rde_util.hpp"
+#endif
 #include "http/utility.hpp"
 #include "human_sort.hpp"
 
@@ -103,6 +106,19 @@ inline void handleCollectionMembers(
             nlohmann::json& storageControllerArray = members;
             redfish::getNvmeDevices(asyncResp, count, storageControllerArray);
         }
+#endif
+#ifdef ONETREE_RTP
+        getRDECollection(
+            asyncResp, "/redfish/v1/Systems/" + systemName + "/Storage/",
+            [asyncResp, jsonCountKeyName,
+             &members](const std::vector<std::string>& RDEIdList) {
+                for (const std::string& RDEId : RDEIdList)
+                {
+                    BMCWEB_LOG_DEBUG("RDEId {}", RDEId);
+                    members.push_back({{"@odata.id", RDEId}});
+                }
+                asyncResp->res.jsonValue[jsonCountKeyName] = members.size();
+            });
 #endif
     }
 }

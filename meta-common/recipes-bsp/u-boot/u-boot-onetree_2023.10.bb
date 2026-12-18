@@ -18,3 +18,5 @@ PROVIDES += "u-boot"
 S = "${WORKDIR}/git"
 B = "${WORKDIR}/build"
 
+inherit uboot-flash-layout
+

@@ -271,6 +271,8 @@ main() {
     fi
     command -v wait_for_log_sync >/dev/null 2>&1 && wait_for_log_sync || true
     debug_log "wait_for_log_sync called"
+    debug_log "remove modules version (image_active_kernel , image_backup_kernel) file if exists"
+    rm -rf -- /var/lib/phosphor-bmc-code-mgmt/image_*_* 2>/dev/null || true
     
     exit 0
 }

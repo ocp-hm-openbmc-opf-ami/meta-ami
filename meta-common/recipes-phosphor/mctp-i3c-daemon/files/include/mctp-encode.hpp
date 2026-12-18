@@ -26,6 +26,7 @@
 #define MCTP_CTRL_HDR_INSTANCE_ID_MASK 0x1F
 
 #define MCTP_CTRL_CC_SUCCESS 0x00
+#define MCTP_CTRL_CC_ERROR_UNSUPPORTED_CMD 0x05
 
 /* Define mctp_eid_t as uint8_t */
 typedef uint8_t mctp_eid_t;

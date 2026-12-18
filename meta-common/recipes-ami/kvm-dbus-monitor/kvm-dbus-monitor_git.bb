@@ -17,9 +17,13 @@ inherit pkgconfig meson systemd
 inherit obmc-phosphor-systemd
 
 SYSTEMD_SERVICE:${PN} += "kvm-dbus-monitor.service"
+SYSTEMD_SERVICE:${PN} += "${@bb.utils.contains('MULTI_HOST_DEFAULT_MODE', '1', 'kvm-dbus-monitor1.service', 'auto-video-trigger.timer', d)}"
 
-FILES:${PN} += "${systemd_system_unitdir}/auto-video-trigger.timer \
-                ${systemd_system_unitdir}/auto-video-trigger.service"
+PACKAGECONFIG:append ="${@bb.utils.contains('MULTI_HOST_DEFAULT_MODE', '1', ' dual_node', ' ', d)}"
+PACKAGECONFIG[dual_node] = "-Ddual_node=enabled,-Ddual_node=disabled"
 
-SYSTEMD_SERVICE:${PN} += "auto-video-trigger.timer"
+FILES:${PN} += "${@bb.utils.contains('MULTI_HOST_DEFAULT_MODE', '1', '', \
+                '${systemd_system_unitdir}/auto-video-trigger.timer \
+                 ${systemd_system_unitdir}/auto-video-trigger.service', d)}"
+
 

@@ -29,8 +29,7 @@ fi
 export LOCAL_PATH
 
 # ---- Config -----------------------------------------------------------------
-: "${preserve_bios:=/tmp/preserveBIOS.json}"
-
+: "${preserve_bios:=/etc/preserveBIOS.json}"
 # ---- fail-safe trap ----------------------------------------------------------
 trap '
   rc=$?

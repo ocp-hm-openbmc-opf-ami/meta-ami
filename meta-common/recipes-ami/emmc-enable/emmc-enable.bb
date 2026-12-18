@@ -11,7 +11,12 @@ SRC_URI = "file://enable-emmc.sh \
 
 inherit obmc-phosphor-systemd
 
-RDEPENDS:${PN} = "bash e2fsprogs-mke2fs "
+# util-linux-fdisk/-blkid are required explicitly: without them, "fdisk" and
+# "blkid" resolve to the busybox applets (lower update-alternatives priority,
+# but still the only provider if util-linux's versions aren't pulled in).
+# BusyBox's fdisk has no GPT ("g") support at all, so enable-emmc.sh's GPT
+# partitioning silently fails and falls back to a stale/invalid DOS table.
+RDEPENDS:${PN} = "bash e2fsprogs-mke2fs util-linux-fdisk util-linux-blkid"
 
 # Custom task to convert JSON to conf file
 python do_convert_json_to_conf() {

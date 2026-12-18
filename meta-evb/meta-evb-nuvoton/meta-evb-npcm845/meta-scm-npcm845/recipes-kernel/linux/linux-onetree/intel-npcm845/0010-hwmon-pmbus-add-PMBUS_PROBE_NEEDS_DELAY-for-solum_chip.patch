@@ -1,0 +1,167 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gokulc <gokulc@ami.com>
+Date: Mon, 28 Sep 2026 00:00:00 +0000
+Subject: [PATCH] hwmon: pmbus: add PMBUS_PROBE_NEEDS_DELAY and use it for
+ solum_pssf162202
+
+Live NPCM845 i2c8 master counters
+(/sys/kernel/debug/npcm_i2c/f0088000.i2c/nack_cnt) show that some
+PMBus chips' management MCU cannot keep up with pmbus_identify()/
+pmbus_find_sensor_groups()'s back-to-back, zero-delay capability-probe
+reads: roughly 40% of these reads get NACKed at the wire level even
+though every one of the same registers reads back a valid value when
+issued individually (normal spacing). PMBUS_SKIP_STATUS_CHECK does not
+help here since it only bypasses the STATUS_CML re-validation after a
+successful read; it does nothing when the raw i2c_smbus transaction
+itself is NACKed.
+
+Add PMBUS_PROBE_NEEDS_DELAY: when a chip id sets this flag, the core
+inserts a short delay before every probe-time register read
+(pmbus_check_register(), pmbus_check_status_register() and
+pmbus_check_block_register(), which together cover
+pmbus_find_sensor_groups(), pmbus_identify_common()'s VOUT_MODE
+detection, and pmbus_find_attributes()'s status/alarm discovery). This
+lets the standard auto-probe run to completion and correctly discover
+this class of chip's actual capabilities and VOUT scaling, instead of
+needing a hardcoded, chip-specific capability table. The flag defaults
+off, so chips that don't set it see no behavior change.
+
+The Solum PSSF162202 (IS162F22) PSU is exactly this class of chip: it
+NACKs roughly 40% of the generic auto-probe's back-to-back register
+reads (confirmed via the same NPCM845 i2c8 master's debugfs nack_cnt
+counter), which is why only vin/vout ended up exposed under hwmon with
+the plain "pmbus" compatible.
+
+Add a dedicated "solum_pssf162202" id using the new
+PMBUS_PROBE_NEEDS_DELAY flag: it paces the existing
+pmbus_identify()/pmbus_find_sensor_groups() auto-probe with a short
+delay per register so the PSU's management MCU has time to finish
+servicing the previous command. This keeps proper auto-detection of
+capabilities and VOUT scaling (VOUT_MODE), rather than guessing them.
+Board device trees can select this id explicitly instead of the bare
+"pmbus" compatible.
+
+Upstream-Status: Inappropriate [Vendor/board specific change]
+
+Signed-off-by: Gokul C <gokulc@ami.com>
+---
+ drivers/hwmon/pmbus/pmbus.c      | 12 +++++++++++-
+ drivers/hwmon/pmbus/pmbus_core.c | 17 ++++++++++++++++-
+ include/linux/pmbus.h            | 10 ++++++++++
+ 3 files changed, 37 insertions(+), 2 deletions(-)
+
+diff --git a/drivers/hwmon/pmbus/pmbus.c b/drivers/hwmon/pmbus/pmbus.c
+index a2aad81..8b5c6a1 100644
+--- a/drivers/hwmon/pmbus/pmbus.c
++++ b/drivers/hwmon/pmbus/pmbus.c
+@@ -252,6 +252,16 @@ static const struct pmbus_device_info pmbus_info_one_status = {
+ };
+ 
+ /*
++ * This PSU's management MCU cannot keep up with the standard auto-probe's
++ * back-to-back register reads (measured ~40% NACK rate), so pace probe-time
++ * reads with PMBUS_PROBE_NEEDS_DELAY instead of hardcoding its capabilities.
++ */
++static const struct pmbus_device_info pmbus_info_solum_pssf162202 = {
++	.pages = 1,
++	.flags = PMBUS_SKIP_STATUS_CHECK | PMBUS_PROBE_NEEDS_DELAY
++};
++
++/*
+  * Use driver_data to set the number of pages supported by the chip.
+  */
+ static const struct i2c_device_id pmbus_id[] = {
+@@ -277,6 +287,7 @@ static const struct i2c_device_id pmbus_id[] = {
+ 	{"pdt012", (kernel_ulong_t)&pmbus_info_one},
+ 	{"pmbus", (kernel_ulong_t)&pmbus_info_zero},
+ 	{"sgd009", (kernel_ulong_t)&pmbus_info_one_skip},
++	{"solum_pssf162202", (kernel_ulong_t)&pmbus_info_solum_pssf162202},
+ 	{"tps40400", (kernel_ulong_t)&pmbus_info_one},
+ 	{"tps544b20", (kernel_ulong_t)&pmbus_info_one},
+ 	{"tps544b25", (kernel_ulong_t)&pmbus_info_one},
+diff --git a/drivers/hwmon/pmbus/pmbus_core.c b/drivers/hwmon/pmbus/pmbus_core.c
+index 1111111..2222222 100644
+--- a/drivers/hwmon/pmbus/pmbus_core.c
++++ b/drivers/hwmon/pmbus/pmbus_core.c
+@@ -14,6 +14,7 @@
+ #include <linux/err.h>
+ #include <linux/slab.h>
+ #include <linux/i2c.h>
++#include <linux/delay.h>
+ #include <linux/hwmon.h>
+ #include <linux/hwmon-sysfs.h>
+ #include <linux/pmbus.h>
+@@ -28,6 +29,13 @@
+  * with each call to krealloc
+  */
+ #define PMBUS_ATTR_ALLOC_SIZE	32
++
++/*
++ * Delay applied before each probe-time register read when
++ * PMBUS_PROBE_NEEDS_DELAY is set. See that flag's documentation.
++ */
++#define PMBUS_PROBE_DELAY_US	10000
++
+ #define PMBUS_NAME_SIZE		24
+ 
+ struct pmbus_sensor {
+@@ -563,6 +571,12 @@ void pmbus_clear_faults(struct i2c_client *client)
+ }
+ EXPORT_SYMBOL_NS_GPL(pmbus_clear_faults, PMBUS);
+ 
++static void pmbus_probe_delay(struct pmbus_data *data)
++{
++	if (data->flags & PMBUS_PROBE_NEEDS_DELAY)
++		usleep_range(PMBUS_PROBE_DELAY_US, PMBUS_PROBE_DELAY_US * 2);
++}
++
+ static int pmbus_check_status_cml(struct i2c_client *client)
+ {
+ 	struct pmbus_data *data = i2c_get_clientdata(client);
+@@ -585,6 +599,7 @@ static bool pmbus_check_register(struct i2c_client *client,
+ 	int rv;
+ 	struct pmbus_data *data = i2c_get_clientdata(client);
+ 
++	pmbus_probe_delay(data);
+ 	rv = func(client, page, reg);
+ 	if (rv >= 0 && !(data->flags & PMBUS_SKIP_STATUS_CHECK))
+ 		rv = pmbus_check_status_cml(client);
+@@ -600,6 +615,7 @@ static bool pmbus_check_status_register(struct i2c_client *client, int page)
+ 	int status;
+ 	struct pmbus_data *data = i2c_get_clientdata(client);
+ 
++	pmbus_probe_delay(data);
+ 	status = data->read_status(client, page);
+ 	if (status >= 0 && !(data->flags & PMBUS_SKIP_STATUS_CHECK) &&
+ 	    (status & PB_STATUS_CML)) {
+@@ -645,6 +661,7 @@ static bool __maybe_unused pmbus_check_block_register(struct i2c_client *client,
+ 	struct pmbus_data *data = i2c_get_clientdata(client);
+ 	char data_buf[I2C_SMBUS_BLOCK_MAX + 2];
+ 
++	pmbus_probe_delay(data);
+ 	rv = pmbus_read_block_data(client, page, reg, data_buf);
+ 	if (rv >= 0 && !(data->flags & PMBUS_SKIP_STATUS_CHECK))
+ 		rv = pmbus_check_status_cml(client);
+diff --git a/include/linux/pmbus.h b/include/linux/pmbus.h
+index 3333333..4444444 100644
+--- a/include/linux/pmbus.h
++++ b/include/linux/pmbus.h
+@@ -73,6 +73,16 @@
+  */
+ #define PMBUS_USE_COEFFICIENTS_CMD		BIT(5)
+ 
++/*
++ * PMBUS_PROBE_NEEDS_DELAY
++ *
++ * Some PMBus chips have a management MCU that cannot keep up with the
++ * PMBus core's back-to-back capability-probe reads and NACK most of them.
++ * Setting this flag makes the core pace probe-time register reads with a
++ * short delay so the chip has time to finish servicing the previous command.
++ */
++#define PMBUS_PROBE_NEEDS_DELAY			BIT(6)
++
+ struct pmbus_platform_data {
+ 	u32 flags;		/* Device specific flags */
+ 
+-- 
+2.34.1

@@ -48,6 +48,7 @@ trap '
 debug_log "Trap for clean failure reporting set"
 
 # ---------- Helpers ----------
+PERSIST_DIR="/var/lib/phosphor-bmc-code-mgmt"
 
 # Read boot source: 0=CS0(active), 1=CS1(backup)
 _read_boot_source() {
@@ -66,6 +67,28 @@ find_mtd_by_label() {
   else
     awk -v n="$1" -F '[: "]+' '$0 ~ "\"" n "\"$" {sub(/:/,"",$1); print $1}' /proc/mtd
   fi
+}
+
+# Function to update BMC version after successful flash
+set_bmc_version_prop() {
+    local file_target_name="$1"
+    # Extract version from MANIFEST file in the uploaded directory
+    local manifest_file="$IMAGE_DIR/MANIFEST"
+    local version="unknown" # Default version if not found
+    if [ -f "$manifest_file" ]; then
+        version=$(grep -E '^version=' "$manifest_file" 2>/dev/null | cut -d'=' -f2 | tr -d '"' | tr -d "'")
+        if [ -z "$version" ]; then
+            debug_log "Version not found in MANIFEST, using default"
+            version="unknown"
+        fi
+    else
+        debug_log "MANIFEST file not found at $manifest_file, using default version"
+    fi
+
+    # Save version to persist directory
+    version_file="$PERSIST_DIR/$file_target_name"
+    mkdir -p "$PERSIST_DIR"
+    echo "VERSION=$version" > "$version_file"
 }
 
 # Detect partition name from image filename
@@ -138,7 +161,11 @@ detect_partition_name() {
         ;;
     esac
   else
-    echo "$part_name"
+    if [[ $TARGET == image_backup* ]]; then
+      echo "alt-$part_name"
+    else
+      echo "$part_name"
+    fi
   fi
 }
 
@@ -313,6 +340,16 @@ FLASH_FAILED=0
 
 for img_file in $IMAGE_FILES; do
   img_basename="$(basename "$img_file")"
+  if [[ $TARGET == image_* ]]; then
+    section_name="${TARGET#image_*_}"
+    section_name="${section_name//_/-}"
+    image_name="${img_basename#image-}"
+
+   if [ "$section_name" != "$image_name" ] && ! { [ "$section_name" = "image-a" ] && [ "$image_name" = "runtime" ]; }; then
+      debug_log "Skipping $img_basename for TARGET=$TARGET (section $section_name does not match image name $image_name)"
+      continue
+    fi
+  fi
   log "Processing $img_basename..."
   
   # Detect partition name from image filename
@@ -325,19 +362,29 @@ for img_file in $IMAGE_FILES; do
   log "Detected partition: $PARTITION_NAME for $img_basename"
   debug_log "PARTITION_NAME=$PARTITION_NAME img_file=$img_file"
   
-  # Flash the image
+  # Flash the image; record the version only for a partition that was written
   if write_partition "$PARTITION_NAME" "$img_file"; then
     log "Successfully flashed $img_basename to $PARTITION_NAME"
     FLASH_COUNT=$((FLASH_COUNT + 1))
+    if [[ $PARTITION_NAME == alt-* ]]; then
+      file_target_name="image_backup_${PARTITION_NAME#alt-}"
+    else
+      file_target_name="image_active_${PARTITION_NAME}"
+    fi
+    set_bmc_version_prop "$file_target_name"
   else
     log "ERROR: Failed to flash $img_basename to $PARTITION_NAME"
     FLASH_FAILED=$((FLASH_FAILED + 1))
   fi
 done
 
-# Check results
-if [ "$FLASH_FAILED" -gt 0 ]; then
-  log "Component image update failed: $FLASH_FAILED failed, $FLASH_COUNT succeeded"
+# Check results; zero flashed images means no package image matched TARGET
+if [ "$FLASH_FAILED" -gt 0 ] || [ "$FLASH_COUNT" -eq 0 ]; then
+  if [ "$FLASH_FAILED" -gt 0 ]; then
+    log "Component image update failed: $FLASH_FAILED failed, $FLASH_COUNT succeeded"
+  else
+    log "Component image update failed: no image matched TARGET=$TARGET"
+  fi
   redfish_log_abort "Component image update failed"
   update_percentage "$UPDATE_PERCENT_FAIL"
   exit 1
