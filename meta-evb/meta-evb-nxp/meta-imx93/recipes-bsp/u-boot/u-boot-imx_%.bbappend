@@ -1,4 +1,4 @@
-# Allow U-Boot to search this layer’s files directory
+# Allow U-Boot to search this layerâ€™s files directory
 FILESEXTRAPATHS:prepend := "${THISDIR}/files:"
 
 SRC_URI += "file://custom-bmc-env.txt file://imx93-qspi-env.cfg"

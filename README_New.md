@@ -6,14 +6,17 @@ for the latest requirements
 #### Ubuntu
 ```
 $ sudo apt install git python3-distutils gcc g++ make file wget \
-    gawk diffstat bzip2 cpio chrpath zstd lz4 bzip2
+    gawk diffstat bzip2 cpio chrpath zstd lz4 bzip2 python3-yaml
 ```
 
 #### Fedora
 ```
-$ sudo dnf install git python3 gcc g++ gawk which bzip2 chrpath cpio
+$ sudo dnf install git python3 python3-pyyaml gcc g++ gawk which bzip2 chrpath cpio
 hostname file diffutils diffstat lz4 wget zstd rpcgen patch
 ```
+
+The Python used by BitBake must be able to import `yaml`, including in build
+containers. Verify it with `python3 -c "import yaml"`.
 ### 2) Common Repository for All the Build
 ```
 - git clone https://github.com/ocp-hm-openbmc-opf-ami/openbmc openbmc; cd openbmc
