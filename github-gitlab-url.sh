@@ -62,6 +62,10 @@
 
 	sed -i 's/git.ami.com\/core\/ami-bmc\/one-tree\/core\/libpdkhook.git;protocol=https;branch=main/git@github.com\/ocp-hm-openbmc-opf-ami\/libpdkhook.git;protocol=https;branch=main/g' meta-ami/meta-common/recipes-ami/libpdkhook/libpdkhook_git.bb
 
+	sed -i 's|git\.ami\.com/core/ami-bmc/one-tree/core/libhelper\.git;protocol=https;branch=main|github.com/ocp-hm-openbmc-opf-ami/libhelper.git;protocol=https;branch=main|g' meta-ami/meta-common/recipes-ami/libhelper/libhelper_git.bb
+
+	sed -i 's|git\.ami\.com/core/ami-bmc/one-tree/core/libvncserver;branch=master;protocol=https|github.com/ocp-hm-openbmc-opf-ami/libvncserver.git;branch=master;protocol=https|g' meta-ami/meta-common/recipes-graphics/libvncserver/libvncserver_%.bbappend
+
 	sed -i 's|git\.ami\.com/core/ami-bmc/base-tech/linux-lf\.git|git@github.com/ocp-hm-openbmc-opf-ami/linux.git|g' meta-ami/meta-common/recipes-kernel/linux/linux-onetree.bb
 
 	sed -i 's|git\.ami\.com/core/ami-bmc/base-tech/u-boot-onetree\.git|github.com/ocp-hm-openbmc-opf-ami/u-boot-onetree.git|g' meta-ami/meta-common/recipes-bsp/u-boot/u-boot*onetree_2019.04.bb meta-ami/meta-common/recipes-bsp/u-boot/u-boot*onetree_2023.10.bb
