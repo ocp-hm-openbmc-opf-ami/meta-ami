@@ -2,7 +2,8 @@ FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 PROJECT_SRC_DIR := "${THISDIR}/${PN}"
 
 SRCREV_override = "178f50fbeb44458f32268214dd066616a323073e"
-SRC_URI += "git://git.ami.com/core/ami-bmc/one-tree/core/phosphor-sel-logger.git;branch=master;protocol=https;name=override;"
+AMI_SEL_LOGGER_SRC_URI = "git://git.ami.com/core/ami-bmc/one-tree/core/phosphor-sel-logger.git;branch=master;protocol=https;name=override;"
+SRC_URI += "${AMI_SEL_LOGGER_SRC_URI}"
 SRCREV_FORMAT = "override"
 
 EXTRA_OEMESON +=  "-Dsel-extended=true"

@@ -7,6 +7,7 @@ LIC_FILES_CHKSUM = "file://Licenses/README;md5=30503fd321432fc713238f582193b78e"
 PE = "1"
 
 BRANCH = "onetree-dev-v2019.04"
+# CI_KEEP_RECIPE_SOURCE
 SRC_URI = "git://git.ami.com/core/ami-bmc/base-tech/u-boot-onetree.git;protocol=https;branch=onetree-dev-v2019.04"
 
 SRCREV = "6a2dc9a722fecb677db20d78c0ded85afc1e90c7"

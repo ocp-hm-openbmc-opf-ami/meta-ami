@@ -5,9 +5,8 @@ DEPENDS:append = "${@bb.utils.contains('PACKAGECONFIG', 'send-to-logger', ' phos
 RDEPENDS:${PN}:remove = "intel-ipmi-oem-ext"
 
 # Use upstream SEL logger on NXP to avoid the AMI fork's Intel dependencies.
-SRC_URI:remove = "git://git.ami.com/core/ami-bmc/one-tree/core/phosphor-sel-logger.git;branch=master;protocol=https;name=override;"
-SRCREV_FORMAT = "override"
-SRCREV_override = "b52235ba74879bd5f5aeac41e2518bb1ad880cd9"
+SRC_URI:remove = "${AMI_SEL_LOGGER_SRC_URI}"
+SRCREV:nxp = "5bafde6f7769e314feb7d091d50f20f6631fbb06"
 
 EXTRA_OEMESON:remove = "-Dsel-extended=true"
 EXTRA_OEMESON:remove = "-Dlog-crash=false"
