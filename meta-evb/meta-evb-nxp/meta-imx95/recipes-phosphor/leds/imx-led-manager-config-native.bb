@@ -7,13 +7,16 @@ inherit native
 
 PROVIDES += "virtual/phosphor-led-manager-config-native"
 
-SRC_URI += "file://led.yaml"
+SRC_URI += "file://led.yaml \
+            file://led-group-config.json"
+
 S = "${WORKDIR}/sources"
 UNPACKDIR = "${S}"
 
-# Copies example led layout yaml file
 do_install() {
     SRC=${S}
     DEST=${D}${datadir}/phosphor-led-manager
-    install -D ${SRC}/led.yaml ${DEST}/led.yaml
+    install -d ${DEST}
+    install -m 0644 ${SRC}/led.yaml ${DEST}/led.yaml
+    install -m 0644 ${SRC}/led-group-config.json ${DEST}/led-group-config.json
 }
