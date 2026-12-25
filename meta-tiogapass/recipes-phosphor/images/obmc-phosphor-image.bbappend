@@ -52,6 +52,12 @@ EXTRA_IMAGE_FEATURES:remove = " \
 # Skip locale payloads.
 IMAGE_LINGUAS = ""
 
+XZ_COMPRESSION_LEVEL = "-6e"
+TIOGAPASS_XZ_THREADS = "1"
+XZ_THREADS = "${TIOGAPASS_XZ_THREADS}"
+# XZ_THREADS is excluded from normal task signatures.
+do_image_cpio[vardeps] += "TIOGAPASS_XZ_THREADS"
+
 # Remove bundled Redfish schemas.
 remove_redfish_schemas() {
     rm -rf ${IMAGE_ROOTFS}/usr/share/www/redfish
