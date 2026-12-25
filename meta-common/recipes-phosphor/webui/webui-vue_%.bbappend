@@ -67,6 +67,21 @@ do_compile:prepend() {
         fi
     done
 
+    # Add platform-specific environment variables
+    add_platform_var() {
+        var_name="$1"
+        var_value="$2"
+        env_var="${var_name}=\"true\""
+
+        if [ -n "${var_value}" ] && ! grep -q "^${var_name}=" "${S}/.env.intel"; then
+            echo "${env_var}" >> "${S}/.env.intel"
+            bbplain "Added platform variable: ${env_var}"
+        fi
+    }
+
+    add_platform_var "VUE_APP_PLATFORM_SOC_${KMACHINE}" "${KMACHINE}"
+    add_platform_var "VUE_APP_PLATFORM_${MACHINE}" "${MACHINE}"
+
     bbwarn "Generated environment variables in .env file"
 
     cp -vf ${S}/.env.intel ${S}/.env

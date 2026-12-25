@@ -12,6 +12,7 @@ FILES:${PN} += "${datadir}/pldm"
 SRCREV = "c3eac164e7955ae0155c75250705d5a0c9efe71f"
 SRC_URI = "git://git.ami.com/core/ami-bmc/one-tree/core/ot-pldm.git;protocol=https;branch=main;"
 
+
 inherit meson pkgconfig
 inherit systemd
 DEPENDS += "function2"
@@ -46,6 +47,7 @@ EXTRA_OEMESON += " \
     -Dresponse-time-out=4800 \
     -Dpldm-type2=enabled \
     -Dpldm-type4=enabled \
+    -Dpldm-type7=enabled \
     -Dot-extension=enabled \
     -Domit-heartbeat=enabled \
     "

@@ -31,4 +31,6 @@ ROOTFS_POSTPROCESS_COMMAND += "${@bb.utils.contains('IMAGE_FEATURES', 'onetree-r
 
 ROOTFS_POSTPROCESS_COMMAND += "write_flash_size_to_file; "
 
+IMAGE_CLASSES:append = "${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-sw-emmc', ' image_types_sw_emmc', '', d)}"
+
 inherit obmc-onetree-apps

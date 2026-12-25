@@ -323,6 +323,11 @@ if test -d "$save" -a "$toram" = "y"
 then
 	mkdir -p $upper
 	cp -rp "$save/." "$upper/"
+	# Stop sol-configure.sh from overwriting the preserved SOL config
+	if test -e "$save/etc/obmc-console/server.ttyS2.conf"
+	then
+		touch "$upper/etc/obmc-console/.sol_preserved"
+	fi
 fi
 
 if test -d "$save" -a "$dorestore" = "y"
@@ -335,6 +340,11 @@ then
 	mount "$rwdev" $rwdir -t "$(probe_fs_type "$rwdev")" -o $rwopts
 	mkdir -p "$upper"
 	cp -rp "$save/." "$upper/"
+	# Stop sol-configure.sh from overwriting the preserved SOL config
+	if test -e "$save/etc/obmc-console/server.ttyS2.conf"
+	then
+		touch "$upper/etc/obmc-console/.sol_preserved"
+	fi
 	umount $rwdir
 	rmdir $rwdir
 fi

@@ -12,5 +12,13 @@ SYSTEMD_SERVICE:${PN} += "${@bb.utils.contains('MULTI_HOST_DEFAULT_MODE', '1', '
 PACKAGECONFIG:append = "${@bb.utils.contains('MULTI_HOST_DEFAULT_MODE', '1', ' dual_node', '', d)}"
 PACKAGECONFIG[dual_node] = "-Ddual_node=enabled,-Ddual_node=disabled"
 
+# eMMC (LMEDIA) based media redirection, controlled by the onetree-emmc-media-redirect feature
+PACKAGECONFIG:append = "${@bb.utils.contains('IMAGE_FEATURES', 'onetree-emmc-media-redirect', ' emmc-media', '', d)}"
+PACKAGECONFIG[emmc-media] = "-Demmc-media=enabled,-Demmc-media=disabled"
+
+# SD card (SDMEDIA) based media redirection, controlled by the onetree-sd-media-redirect feature
+PACKAGECONFIG:append = "${@bb.utils.contains('IMAGE_FEATURES', 'onetree-sd-media-redirect', ' sd-media', '', d)}"
+PACKAGECONFIG[sd-media] = "-Dsd-media=enabled,-Dsd-media=disabled"
+
 FILES_${PN} += "${systemd_system_unitdir}/xyz.openbmc_project.VirtualMedia*.service"
 

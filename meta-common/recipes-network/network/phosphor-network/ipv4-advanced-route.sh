@@ -107,11 +107,19 @@ if [ "$STATE" == "UP" ]; then
 
     if [ $HOSTINTF -eq 1 ]; then
         if [ "$IFACE" == "hostusb0" ]; then
+            # .18: legacy host IP
             ip route add 169.254.0.18 dev $IFACE table $IFACE 2> /dev/null
             ip route add 169.254.0.18 via 169.254.0.17 dev $IFACE metric 1 2> /dev/null
+            # .16: Redfish host IP (per EDK2 RedfishPlatformHostInterfaceLib)
+            ip route add 169.254.0.16 dev $IFACE table $IFACE 2> /dev/null
+            ip route add 169.254.0.16 via 169.254.0.17 dev $IFACE metric 1 2> /dev/null
         elif [ "$IFACE" == "hostusb1" ]; then
+            # .18: legacy host IP
             ip route add 169.254.10.18 dev $IFACE table $IFACE 2> /dev/null
             ip route add 169.254.10.18 via 169.254.10.17 dev $IFACE metric 1 2> /dev/null
+            # .16: Redfish host IP (per EDK2 RedfishPlatformHostInterfaceLib)
+            ip route add 169.254.10.16 dev $IFACE table $IFACE 2> /dev/null
+            ip route add 169.254.10.16 via 169.254.10.17 dev $IFACE metric 1 2> /dev/null
         fi
     else
         if [[ -z "$GATEWAY" ]]; then

@@ -564,9 +564,10 @@ def emit_component_dispatcher(comp: dict, all_components) -> str:
         ]
         if other_names:
             count_lines += [
-                '    _fwupd_with_progress_slice 0 10 _fwupd_extract_pldm_bundle',
-                '    # Count total components for proportional progress slicing',
-                '    _pldm_total=1',
+                '    if [ -x "$PLDM_BUNDLE_TOOL" ]; then',
+                '      _fwupd_with_progress_slice 0 10 _fwupd_extract_pldm_bundle',
+                '      # Count total components for proportional progress slicing',
+                '      _pldm_total=1',
             ]
         else:
             count_lines += [
@@ -649,8 +650,17 @@ def emit_component_dispatcher(comp: dict, all_components) -> str:
             '    export FWUPD_PROGRESS_OFFSET FWUPD_PROGRESS_SCALE',
             '    [ "$_pldm_failed" -eq 0 ] || return 1',
             '    return 0',
-            '  fi',
         ]
+        if other_names:
+            dispatch_lines += [
+                '    fi',
+                '    log "WARN: PLDM bundle extraction tool not found at $PLDM_BUNDLE_TOOL; falling back to direct PLDM flash"',
+                '  fi',
+            ]
+        else:
+            dispatch_lines += [
+                '  fi',
+            ]
         out += count_lines + dispatch_lines
 
     out += [

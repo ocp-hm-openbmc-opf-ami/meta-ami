@@ -4,22 +4,21 @@ INITRAMFS_ROOTFS = "${TMPDIR}/work/${MACHINE}-openbmc-${TARGET_OS}/${INITRAMFS_I
 
 do_generate_static:append() {
 
+    # Plain (non-verity) image-rofs is already packed generically by
+    # flash_static_pack_partitions() from the YAML's rofs binary/offset/size;
+    # only the verity variant needs packing here. The span must be derived
+    # from rofs's own offset+size, not borrowed from FLASH_RWFS_OFFSET - that
+    # only equaled rofs's end under the old fixed rofs-then-rwfs ordering and
+    # breaks (inverted span) once the YAML reorders partitions.
     verity_image = d.getVar('DM_VERITY_IMAGE', True)
     if verity_image:
+        rofs_offset = int(d.getVar('FLASH_ROFS_OFFSET', True))
+        rofs_size = int(d.getVar('FLASH_ROFS_SIZE', True))
         _append_image(os.path.join(d.getVar('IMGDEPLOYDIR', True),
                                 '%s.%s.verity' % (
                                     d.getVar('IMAGE_LINK_NAME', True),
                                     d.getVar('IMAGE_BASETYPE', True))),
-                    int(d.getVar('FLASH_ROFS_OFFSET', True)),
-                    int(d.getVar('FLASH_RWFS_OFFSET', True)))
-
-    if not verity_image:
-        _append_image(os.path.join(d.getVar('IMGDEPLOYDIR', True),
-                                '%s.%s' % (
-                                    d.getVar('IMAGE_LINK_NAME', True),
-                                    d.getVar('IMAGE_BASETYPE', True))),
-                    int(d.getVar('FLASH_ROFS_OFFSET', True)),
-                    int(d.getVar('FLASH_RWFS_OFFSET', True)))
+                    rofs_offset, rofs_offset + rofs_size)
 }
 
 do_mk_static_symlinks:append() {

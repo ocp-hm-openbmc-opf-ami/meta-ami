@@ -62,6 +62,14 @@
 
 	sed -i 's/git@github.com\/ocp-hm-openbmc-opf-ami\/libpdkhook.git;protocol=https;branch=main/git.ami.com\/core\/ami-bmc\/one-tree\/core\/libpdkhook.git;protocol=https;branch=main/g' meta-ami/meta-common/recipes-ami/libpdkhook/libpdkhook_git.bb
 
+	sed -i 's|github\.com/ocp-hm-openbmc-opf-ami/libhelper\.git;protocol=https;branch=main|git.ami.com/core/ami-bmc/one-tree/core/libhelper.git;protocol=https;branch=main|g' meta-ami/meta-common/recipes-ami/libhelper/libhelper_git.bb
+
+	sed -i 's|github\.com/ocp-hm-openbmc-opf-ami/libvncserver\.git;branch=master;protocol=https|git.ami.com/core/ami-bmc/one-tree/core/libvncserver;branch=master;protocol=https|g' meta-ami/meta-common/recipes-graphics/libvncserver/libvncserver_%.bbappend
+
+	sed -i 's|github\.com/ocp-hm-openbmc-opf-ami/phosphor-bmc-code-mgmt\.git;branch=main;protocol=https;name=override|git.ami.com/core/ami-bmc/one-tree/core/phosphor-bmc-code-mgmt;branch=main;protocol=https;name=override|g' meta-ami/meta-common/recipes-phosphor/flash/liblms-hss/liblms-hss_1.0.0.bb
+
+	sed -i 's|github\.com/ocp-hm-openbmc-opf-ami/phosphor-bmc-code-mgmt\.git;branch=main;protocol=https;name=override|git.ami.com/core/ami-bmc/one-tree/core/phosphor-bmc-code-mgmt;branch=main;protocol=https;name=override|g' meta-ami/meta-common/recipes-phosphor/flash/phosphor-software-manager_%.bbappend
+
 	sed -i 's|git@github.com/ocp-hm-openbmc-opf-ami/linux.git|git\.ami\.com/core/ami-bmc/base-tech/linux-lf\.git|g' meta-ami/meta-common/recipes-kernel/linux/linux-onetree.bb
 
 	sed -i 's|github\.com/ocp-hm-openbmc-opf-ami/u-boot-onetree\.git|git.ami.com/core/ami-bmc/base-tech/u-boot-onetree.git|g' meta-ami/meta-common/recipes-bsp/u-boot/u-boot*onetree_2019.04.bb meta-ami/meta-common/recipes-bsp/u-boot/u-boot*onetree_2023.10.bb

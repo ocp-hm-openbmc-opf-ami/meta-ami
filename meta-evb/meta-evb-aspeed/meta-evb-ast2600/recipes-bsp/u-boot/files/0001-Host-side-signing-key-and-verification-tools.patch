@@ -1,0 +1,206 @@
+From 509c30fcd8aad55f8aa711afce8c58a4c831adb9 Mon Sep 17 00:00:00 2001
+From: DanielYu <DanielYu@ami.com>
+Date: Thu, 22 Oct 2026 18:50:19 +0800
+Subject: [PATCH] Host-side signing, key, and verification tools
+
+Upstream-Status: Inappropriate [AST2600 vendor secure boot integration]
+
+---
+ tools/Makefile     | 17 ++++++++++-
+ tools/fit_image.c  | 20 +++++++++++++
+ tools/image-host.c | 18 +++++++++++-
+ tools/lms_keygen.c | 70 ++++++++++++++++++++++++++++++++++++++++++++++
+ 4 files changed, 123 insertions(+), 2 deletions(-)
+ create mode 100644 tools/lms_keygen.c
+
+diff --git a/tools/Makefile b/tools/Makefile
+index 9e7a8e8543..ccf2666d34 100644
+--- a/tools/Makefile
++++ b/tools/Makefile
+@@ -75,6 +75,20 @@ RSA_OBJS-$(CONFIG_FIT_SIGNATURE) := $(addprefix lib/rsa/, \
+ 					rsa-sign.o rsa-verify.o rsa-checksum.o \
+ 					rsa-mod-exp.o)
+ 
++LMS_OBJS-$(CONFIG_LMS_VERIFY) := $(addprefix lib/lms/, \
++	lms-verify.o lms-sign.o lms-file.o endian.o hash.o hss_common.o hss_thread_single.o \
++	hss_verify.o hss_verify_inc.o hss_zeroize.o lm_common.o \
++	lm_ots_common.o lm_ots_verify.o lm_verify.o \
++	hss.o hss_alloc.o hss_aux.o hss_compute.o hss_derive.o hss_generate.o \
++	hss_keygen.o hss_param.o hss_reserve.o hss_sign.o hss_sign_inc.o lm_ots_sign.o)
++
++hostprogs-$(CONFIG_LMS_VERIFY) += lms_keygen
++lms_keygen-objs := lms_keygen.o $(LMS_OBJS-y) lib/sha256.o $(LIBFDT_OBJS)
++
++ifdef CONFIG_LMS_VERIFY
++HOST_EXTRACFLAGS += -DCONFIG_LMS_VERIFY
++endif
++
+ ROCKCHIP_OBS = lib/rc4.o rkcommon.o rkimage.o rksd.o rkspi.o
+ 
+ # common objs for dumpimage and mkimage
+@@ -120,7 +134,8 @@ dumpimage-mkimage-objs := aisimage.o \
+ 			gpimage.o \
+ 			gpimage-common.o \
+ 			mtk_image.o \
+-			$(RSA_OBJS-y)
++			$(RSA_OBJS-y) \
++			$(LMS_OBJS-y)
+ 
+ dumpimage-objs := $(dumpimage-mkimage-objs) dumpimage.o
+ mkimage-objs   := $(dumpimage-mkimage-objs) mkimage.o
+diff --git a/tools/fit_image.c b/tools/fit_image.c
+index 3b867e0656..81d3ac02ad 100644
+--- a/tools/fit_image.c
++++ b/tools/fit_image.c
+@@ -20,6 +20,9 @@
+ #include <stdarg.h>
+ #include <version.h>
+ #include <u-boot/crc.h>
++#ifdef CONFIG_LMS_VERIFY
++#include <u-boot/lms.h>
++#endif
+ 
+ static image_header_t header;
+ 
+@@ -37,6 +40,23 @@ static int fit_add_file_data(struct image_tool_params *params, size_t size_inc,
+ 	if (tfd < 0)
+ 		return -EIO;
+ 
++#ifdef CONFIG_LMS_VERIFY
++	/* Stateful signatures cannot be reused when the FDT needs to grow. */
++	if (!size_inc) {
++		size_t padding = lms_fit_padding(ptr);
++
++		if (padding) {
++			munmap(ptr, sbuf.st_size);
++			close(tfd);
++			size_inc = padding;
++			tfd = mmap_fdt(params->cmdname, tmpfile, size_inc, &ptr,
++					&sbuf, true);
++			if (tfd < 0)
++				return -EIO;
++		}
++	}
++#endif
++
+ 	if (params->keydest) {
+ 		struct stat dest_sbuf;
+ 
+diff --git a/tools/image-host.c b/tools/image-host.c
+index 8e94ee8f3e..0a8593d147 100644
+--- a/tools/image-host.c
++++ b/tools/image-host.c
+@@ -737,10 +737,11 @@ int fit_add_verification_data(const char *keydir, void *keydest, void *fit,
+ int fit_check_sign(const void *fit, const void *key)
+ {
+ 	int cfg_noffset;
++	int key_node, sig_node;
+ 	int ret;
+ 
+ 	cfg_noffset = fit_conf_get_node(fit, NULL);
+-	if (!cfg_noffset)
++	if (cfg_noffset <= 0)
+ 		return -1;
+ 
+ 	printf("Verifying Hash Integrity for node '%s'... ",
+@@ -748,6 +749,21 @@ int fit_check_sign(const void *fit, const void *key)
+ 	ret = fit_config_verify(fit, cfg_noffset);
+ 	if (ret)
+ 		return ret;
++
++	/* SPL FITs use firmware/loadables, which the kernel loader skips. */
++	sig_node = fdt_subnode_offset(key, 0, FIT_SIG_NODENAME);
++	fdt_for_each_subnode(key_node, key, sig_node) {
++		const char *required = fdt_getprop(key, key_node,
++						 "required", NULL);
++
++		if (required && !strcmp(required, "image")) {
++			int images = fdt_path_offset(fit, FIT_IMAGES_PATH);
++
++			if (images < 0 || fdt_first_subnode(fit, images) < 0)
++				return -EINVAL;
++			return fit_all_image_verify(fit) ? 0 : -EPERM;
++		}
++	}
+ 	ret = bootm_host_load_images(fit, cfg_noffset);
+ 
+ 	return ret;
+diff --git a/tools/lms_keygen.c b/tools/lms_keygen.c
+new file mode 100644
+index 0000000000..3b05497299
+--- /dev/null
++++ b/tools/lms_keygen.c
+@@ -0,0 +1,70 @@
++// SPDX-License-Identifier: GPL-2.0+
++/* Generate a single-level liboqs pair without replacing existing keys. */
++#include "mkimage.h"
++#include <fcntl.h>
++#include <sys/random.h>
++#include <unistd.h>
++#include "../lib/lms/lms-file.h"
++#include "../lib/lms/lms_params.h"
++#include "../lib/lms/hss_zeroize.h"
++
++static bool random_bytes(void *output, size_t length)
++{
++	unsigned char *p = output;
++	ssize_t n;
++
++	while (length) {
++		n = getrandom(p, length, 0);
++		if (n < 0 && errno == EINTR)
++			continue;
++		if (n <= 0)
++			return false;
++		p += n;
++		length -= n;
++	}
++	return true;
++}
++
++int main(int argc, char **argv)
++{
++	const struct lms_fit_params *params;
++	struct lms_key_file key;
++	struct hss_extra_info extra = { 0 };
++	unsigned char priv[HSS_MAX_PRIVATE_KEY_LEN] = { 0 };
++	unsigned char pub[LMS_PUBLIC_KEY_LEN];
++	int ret;
++
++	params = argc == 4 ? lms_params_find(argv[3]) : NULL;
++	if (!params) {
++		fprintf(stderr, "Usage: %s KEYDIR KEYNAME %s\n", argv[0],
++			"lms-sha256-h{5,10,15,20,25}-w{1,2,4,8}");
++		return EXIT_FAILURE;
++	}
++	ret = lms_key_lock(&key, argv[1], argv[2]);
++	if (ret)
++		goto out;
++	if (!access(key.private_path, F_OK) || !access(key.public_path, F_OK)) {
++		fprintf(stderr, "Refusing to replace an existing LMS key\n");
++		ret = -EEXIST;
++		goto out;
++	}
++	if (!hss_generate_private_key(random_bytes, 1, &params->lms_type,
++				      &params->lmots_type, NULL, priv, pub,
++				      sizeof(pub), NULL, 0, &extra)) {
++		fprintf(stderr, "LMS key generation failed (liboqs error %d)\n",
++			extra.error_code);
++		ret = -EIO;
++		goto out;
++	}
++	ret = lms_create_pair(&key, priv, sizeof(priv), pub, sizeof(pub));
++	if (!ret)
++		printf("Created %s.pub and %s.priv (%s)\n",
++		       argv[2], argv[2], argv[3]);
++out:
++	hss_zeroize(priv, sizeof(priv));
++	lms_key_close(&key);
++	if (ret)
++		fprintf(stderr, "LMS key generation failed: %s\n",
++			strerror(-ret));
++	return ret ? EXIT_FAILURE : EXIT_SUCCESS;
++}
+-- 
+2.43.0
+

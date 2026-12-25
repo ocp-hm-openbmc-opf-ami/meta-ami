@@ -409,7 +409,7 @@ done
 # Final result
 if [ "$success" = true ]; then
     # Create marker file to indicate successful rescan
-    #touch /tmp/.mctp_i3c_rescan_done
+    # (Marker is created by mctp-discovery.sh in /run/mctp-discovery, not /tmp)
 
     echo "=== SCAN COMPLETE: All $num_devices device(s) detected on bus $bus_num ==="
 

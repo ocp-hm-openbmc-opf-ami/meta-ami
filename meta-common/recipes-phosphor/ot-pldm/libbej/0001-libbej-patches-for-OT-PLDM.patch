@@ -1,0 +1,1285 @@
+From c8e54c8027856af5fbcd1d3ed74b790aac1a6508 Mon Sep 17 00:00:00 2001
+From: henryliu <henryliu@ami.com>
+Date: Wed, 10 Sep 2025 17:38:05 +0800
+Subject: [PATCH 1/7] Fix-Bejdecoder-and-Add-bejResourceLink-Support
+
+Upstream-Status: Inappropriate [AMI specific change]
+---
+ include/libbej/bej_decoder_core.h   |  7 +++
+ include/libbej/bej_decoder_json.hpp |  8 ++-
+ include/libbej/meson.build          |  3 +-
+ src/bej_decoder_core.c              | 86 +++++++++++++++++++++++++++--
+ src/bej_decoder_json.cpp            | 52 ++++++++++++++++-
+ 5 files changed, 145 insertions(+), 11 deletions(-)
+
+diff --git a/include/libbej/bej_decoder_core.h b/include/libbej/bej_decoder_core.h
+index 919c396..8426466 100644
+--- a/include/libbej/bej_decoder_core.h
++++ b/include/libbej/bej_decoder_core.h
+@@ -127,6 +127,12 @@ struct BejDecodedCallback
+      */
+     int (*callbackAnnotation)(const char* propertyName, void* dataPtr);
+ 
++    /**
++     * @brief Calls when a ResourceLink property is found.
++     */
++    int (*callbackResourceLink)(const char* propertyName, uint64_t resourceId,
++                                void* dataPtr);
++
+     /**
+      * @brief Calls when a read only property is found.
+      */
+@@ -182,6 +188,7 @@ struct BejHandleTypeFuncParam
+     const struct BejStackCallback* stackCallback;
+     void* callbacksDataPtr;
+     void* stackDataPtr;
++    bool isCommaNeeded;
+ };
+ 
+ /**
+diff --git a/include/libbej/bej_decoder_json.hpp b/include/libbej/bej_decoder_json.hpp
+index 21c25d6..06f5587 100644
+--- a/include/libbej/bej_decoder_json.hpp
++++ b/include/libbej/bej_decoder_json.hpp
+@@ -5,6 +5,7 @@
+ 
+ #include <span>
+ #include <string>
++#include <unordered_map>
+ #include <vector>
+ 
+ namespace libbej
+@@ -21,10 +22,13 @@ class BejDecoderJson
+      *
+      * @param[in] dictionaries - dictionaries needed for decoding.
+      * @param[in] encodedPldmBlock - encoded PLDM block.
++     * @param[in] resourceIdToUriMap - mapping of resource IDs to URIs.
+      * @return 0 if successful.
+      */
+-    int decode(const BejDictionaries& dictionaries,
+-               const std::span<const uint8_t> encodedPldmBlock);
++    int decode(
++        const BejDictionaries& dictionaries,
++        const std::span<const uint8_t> encodedPldmBlock,
++        const std::unordered_map<uint32_t, std::string>& resourceIdToUriMap);
+ 
+     /**
+      * @brief Get the JSON output related to the latest call to decode.
+diff --git a/include/libbej/meson.build b/include/libbej/meson.build
+index 6866643..e8504e3 100644
+--- a/include/libbej/meson.build
++++ b/include/libbej/meson.build
+@@ -5,7 +5,8 @@ libbej_headers = files(
+   'bej_common.h',
+   'bej_encoder_core.h',
+   'bej_encoder_metadata.h',
+-  'bej_encoder_json.hpp'
++  'bej_encoder_json.hpp',
++  'bej_tree.h'
+ )
+ 
+ install_headers(
+diff --git a/src/bej_decoder_core.c b/src/bej_decoder_core.c
+index 09a9430..4043f5c 100644
+--- a/src/bej_decoder_core.c
++++ b/src/bej_decoder_core.c
+@@ -124,8 +124,8 @@ static void bejInitSFLVStruct(struct BejHandleTypeFuncParam* params)
+  * @param[in] params - a valid BejHandleTypeFuncParam struct.
+  * @return offset with respect to the start of the encoded stream.
+  */
+-static uint32_t
+-    bejGetFirstTupleOffset(const struct BejHandleTypeFuncParam* params)
++static uint32_t bejGetFirstTupleOffset(
++    const struct BejHandleTypeFuncParam* params)
+ {
+     struct BejSFLVOffset localOffset;
+     // Get the offset of the value with respect to the current encoded segment
+@@ -176,6 +176,24 @@ static int bejGetDictionaryAndProperty(
+ 
+     int ret =
+         bejDictGetProperty(*dictionary, dictPropOffset, sequenceNumber, prop);
++    if (ret == bejErrorUnknownProperty || schemaType == bejAnnotation)
++    {
++        if (schemaType == bejAnnotation)
++        {
++            dictPropOffset = bejDictGetFirstAnnotatedPropertyOffset();
++        }
++        else
++        {
++            dictPropOffset = bejDictGetPropertyHeadOffset();
++        }
++        fprintf(
++            stderr,
++            "Unknown property with sequence number %u, retry from dict offset= %u\n",
++            sequenceNumber, dictPropOffset);
++        ret = bejDictGetProperty(*dictionary, dictPropOffset, sequenceNumber,
++                                 prop);
++    }
++
+     if (ret != 0)
+     {
+         fprintf(stderr, "Failed to get dictionary property for offset: %u\n",
+@@ -246,6 +264,7 @@ static int bejProcessEnding(struct BejHandleTypeFuncParam* params,
+             params->state.mainDictPropOffset = ending->mainDictPropOffset;
+             params->state.annoDictPropOffset = ending->annoDictPropOffset;
+             params->state.addPropertyName = ending->addPropertyName;
++            params->isCommaNeeded = true;
+ 
+             if (ending->sectionType == bejSectionSet)
+             {
+@@ -261,7 +280,7 @@ static int bejProcessEnding(struct BejHandleTypeFuncParam* params,
+             }
+             params->stackCallback->stackPop(params->stackDataPtr);
+         }
+-        else
++        else if (params->isCommaNeeded)
+         {
+             RETURN_IF_CALLBACK_IERROR(
+                 params->decodedCallback->callbackPropertyEnd,
+@@ -270,6 +289,10 @@ static int bejProcessEnding(struct BejHandleTypeFuncParam* params,
+             // still inside the same section.
+             return 0;
+         }
++        else
++        {
++            return 0;
++        }
+     }
+     return 0;
+ }
+@@ -673,6 +696,46 @@ static int bejHandleBejPropertyAnnotation(struct BejHandleTypeFuncParam* params)
+     return 0;
+ }
+ 
++/**
++ * @brief Decodes a BejResourceLink type SFLV BEJ tuple.
++ *
++ * @param[in] params - a valid BejHandleTypeFuncParam struct.
++ * @return 0 if successful.
++ */
++static int bejHandleBejResourceLink(struct BejHandleTypeFuncParam* params)
++{
++    const char* propName = bejGetPropName(params);
++
++    if (params->sflv.valueLength == 0)
++    {
++        RETURN_IF_CALLBACK_IERROR(params->decodedCallback->callbackNull,
++                                  propName, params->callbacksDataPtr);
++    }
++    else
++    {
++        // ResourceLink value is an nnint representing the ResourceID
++        // of Redfish Resource PDR for linked schema
++        uint64_t resourceId = bejGetNnint(params->sflv.value);
++
++        // Check if the callback for ResourceLink exists
++        if (params->decodedCallback->callbackResourceLink != NULL)
++        {
++            RETURN_IF_CALLBACK_IERROR(
++                params->decodedCallback->callbackResourceLink, propName,
++                resourceId, params->callbacksDataPtr);
++        }
++        else
++        {
++            // Fallback: treat as integer if no specific ResourceLink callback
++            RETURN_IF_CALLBACK_IERROR(params->decodedCallback->callbackInteger,
++                                      propName, (int64_t)resourceId,
++                                      params->callbacksDataPtr);
++        }
++    }
++    params->state.encodedStreamOffset = params->sflv.valueEndOffset;
++    return bejProcessEnding(params, /*canBeEmpty=*/false);
++}
++
+ /**
+  * @brief Decodes an encoded bej stream.
+  *
+@@ -717,6 +780,7 @@ static int bejDecode(const uint8_t* schemaDictionary,
+         .stackCallback = stackCallback,
+         .callbacksDataPtr = callbacksDataPtr,
+         .stackDataPtr = stackDataPtr,
++        .isCommaNeeded = true,
+     };
+ 
+     while (params.state.encodedStreamOffset < streamLen)
+@@ -765,24 +829,34 @@ static int bejDecode(const uint8_t* schemaDictionary,
+                 // TODO: Add support for BejBytestring decoding.
+                 fprintf(stderr, "No BejBytestring support\n");
+                 params.state.encodedStreamOffset = params.sflv.valueEndOffset;
++                params.isCommaNeeded = false;
++                RETURN_IF_IERROR(
++                    bejProcessEnding(&params, /*canBeEmpty=*/false));
++                params.isCommaNeeded = true;
+                 break;
+             case bejChoice:
+                 // TODO: Add support for BejChoice decoding.
+                 fprintf(stderr, "No BejChoice support\n");
+                 params.state.encodedStreamOffset = params.sflv.valueEndOffset;
++                params.isCommaNeeded = false;
++                RETURN_IF_IERROR(
++                    bejProcessEnding(&params, /*canBeEmpty=*/false));
++                params.isCommaNeeded = true;
+                 break;
+             case bejPropertyAnnotation:
+                 RETURN_IF_IERROR(bejHandleBejPropertyAnnotation(&params));
+                 break;
+             case bejResourceLink:
+-                // TODO: Add support for BejResourceLink decoding.
+-                fprintf(stderr, "No BejResourceLink support\n");
+-                params.state.encodedStreamOffset = params.sflv.valueEndOffset;
++                RETURN_IF_IERROR(bejHandleBejResourceLink(&params));
+                 break;
+             case bejResourceLinkExpansion:
+                 // TODO: Add support for BejResourceLinkExpansion decoding.
+                 fprintf(stderr, "No BejResourceLinkExpansion support\n");
+                 params.state.encodedStreamOffset = params.sflv.valueEndOffset;
++                params.isCommaNeeded = false;
++                RETURN_IF_IERROR(
++                    bejProcessEnding(&params, /*canBeEmpty=*/false));
++                params.isCommaNeeded = true;
+                 break;
+             default:
+                 break;
+diff --git a/src/bej_decoder_json.cpp b/src/bej_decoder_json.cpp
+index 5f8ddac..a39ca86 100644
+--- a/src/bej_decoder_json.cpp
++++ b/src/bej_decoder_json.cpp
+@@ -10,6 +10,7 @@ struct BejJsonParam
+ {
+     bool* isPrevAnnotated;
+     std::string* output;
++    const std::unordered_map<uint32_t, std::string>* resourceIdToUriMap;
+ };
+ 
+ /**
+@@ -262,6 +263,49 @@ static int callbackAnnotation(const char* propertyName, void* dataPtr)
+     return 0;
+ }
+ 
++/**
++ * @brief Callback for bejResourceLink type.
++ *
++ * @param[in] propertyName - a NULL terminated string.
++ * @param[in] resourceId - resource ID value.
++ * @param[in] dataPtr - pointing to a valid BejJsonParam struct.
++ * @return 0 if successful.
++ */
++static int callbackResourceLink(const char* propertyName, uint64_t resourceId,
++                                void* dataPtr)
++{
++    struct BejJsonParam* params =
++        reinterpret_cast<struct BejJsonParam*>(dataPtr);
++    addPropertyNameToOutput(params, propertyName);
++
++    // Try to find URI for this resourceId
++    if (params->resourceIdToUriMap != nullptr)
++    {
++        auto it =
++            params->resourceIdToUriMap->find(static_cast<uint32_t>(resourceId));
++        if (it != params->resourceIdToUriMap->end())
++        {
++            // Found URI mapping, output the URI string
++            params->output->push_back('\"');
++            params->output->append(it->second);
++            params->output->push_back('\"');
++        }
++        else
++        {
++            // No URI mapping found, output as numeric resourceId
++            params->output->append(std::to_string(resourceId));
++        }
++    }
++    else
++    {
++        // No URI mapping provided, output as numeric resourceId
++        params->output->append(std::to_string(resourceId));
++    }
++
++    *params->isPrevAnnotated = false;
++    return 0;
++}
++
+ /**
+  * @brief Callback for stackEmpty.
+  *
+@@ -324,8 +368,10 @@ static int stackPush(const struct BejStackProperty* const property,
+     return 0;
+ }
+ 
+-int BejDecoderJson::decode(const BejDictionaries& dictionaries,
+-                           const std::span<const uint8_t> encodedPldmBlock)
++int BejDecoderJson::decode(
++    const BejDictionaries& dictionaries,
++    const std::span<const uint8_t> encodedPldmBlock,
++    const std::unordered_map<uint32_t, std::string>& resourceIdToUriMap)
+ {
+     // Clear the previous output if any.
+     output.clear();
+@@ -358,6 +404,7 @@ int BejDecoderJson::decode(const BejDictionaries& dictionaries,
+         .callbackReal = callbackReal,
+         .callbackBool = callbackBool,
+         .callbackAnnotation = callbackAnnotation,
++        .callbackResourceLink = callbackResourceLink,
+         .callbackReadonlyProperty = nullptr,
+     };
+ 
+@@ -365,6 +412,7 @@ int BejDecoderJson::decode(const BejDictionaries& dictionaries,
+     struct BejJsonParam callbackData = {
+         .isPrevAnnotated = &isPrevAnnotated,
+         .output = &output,
++        .resourceIdToUriMap = &resourceIdToUriMap,
+     };
+ 
+     return bejDecodePldmBlock(
+-- 
+2.34.1
+
+
+From 4af2cae7ab2721cf57a2cba884f3dd5721b20584 Mon Sep 17 00:00:00 2001
+From: henryliu <henryliu@ami.com>
+Date: Mon, 22 Sep 2025 18:22:37 +0800
+Subject: [PATCH 2/7] Add-Deferred-Binding-Support
+
+Upstream-Status: Inappropriate [AMI specific change]
+---
+ include/libbej/bej_decoder_json.hpp |   8 +-
+ src/bej_decoder_json.cpp            | 162 ++++++++++++++++++++++++++--
+ 2 files changed, 160 insertions(+), 10 deletions(-)
+
+diff --git a/include/libbej/bej_decoder_json.hpp b/include/libbej/bej_decoder_json.hpp
+index 06f5587..ac39586 100644
+--- a/include/libbej/bej_decoder_json.hpp
++++ b/include/libbej/bej_decoder_json.hpp
+@@ -3,9 +3,9 @@
+ #include "bej_common.h"
+ #include "bej_decoder_core.h"
+ 
++#include <map>
+ #include <span>
+ #include <string>
+-#include <unordered_map>
+ #include <vector>
+ 
+ namespace libbej
+@@ -22,13 +22,15 @@ class BejDecoderJson
+      *
+      * @param[in] dictionaries - dictionaries needed for decoding.
+      * @param[in] encodedPldmBlock - encoded PLDM block.
+-     * @param[in] resourceIdToUriMap - mapping of resource IDs to URIs.
++     * @param[in] resourceUriMap - mapping of resource IDs to URIs.
++     * @param[in] actionUriMap - mapping of resource IDs to Action URIs.
+      * @return 0 if successful.
+      */
+     int decode(
+         const BejDictionaries& dictionaries,
+         const std::span<const uint8_t> encodedPldmBlock,
+-        const std::unordered_map<uint32_t, std::string>& resourceIdToUriMap);
++        const std::map<uint32_t, std::string>& resourceUriMap,
++        const std::map<uint32_t, std::vector<std::string>>& actionUriMap);
+ 
+     /**
+      * @brief Get the JSON output related to the latest call to decode.
+diff --git a/src/bej_decoder_json.cpp b/src/bej_decoder_json.cpp
+index a39ca86..ce471dc 100644
+--- a/src/bej_decoder_json.cpp
++++ b/src/bej_decoder_json.cpp
+@@ -1,5 +1,6 @@
+ #include "bej_decoder_json.hpp"
+ 
++#include <cstdlib>
+ namespace libbej
+ {
+ 
+@@ -10,9 +11,154 @@ struct BejJsonParam
+ {
+     bool* isPrevAnnotated;
+     std::string* output;
+-    const std::unordered_map<uint32_t, std::string>* resourceIdToUriMap;
++    const std::map<uint32_t, std::string>* resourceUriMap;
++    const std::map<uint32_t, std::vector<std::string>>* actionUriMap;
+ };
+ 
++/**
++ * @brief Convert deferred binding value if it starts with "%"
++ *
++ * @param[in] value - input string to check and potentially convert
++ * @param[in] params - BejJsonParam struct containing context data
++ * @return converted string or original value
++ */
++static std::string convertDeferredBinding(const char* value,
++                                          struct BejJsonParam* params)
++{
++    if (value == nullptr || value[0] != '%')
++    {
++        return std::string(value);
++    }
++
++    std::string input(value);
++
++    // Check for "%%" escape sequence
++    if (input == "%%")
++    {
++        return "%";
++    }
++    // Check for "%L" prefix
++    // Macro format: %L<resource-ID>
++    else if (input.length() >= 2 && input.substr(0, 2) == "%L")
++    {
++        // Extract substring after "%L" and convert to uint32
++        std::string numberStr = input.substr(2);
++        if (!numberStr.empty())
++        {
++            try
++            {
++                uint32_t number = std::stoul(numberStr);
++
++                if (params->resourceUriMap != nullptr)
++                {
++                    auto it = params->resourceUriMap->find(number);
++                    if (it != params->resourceUriMap->end())
++                    {
++                        return it->second;
++                    }
++                }
++                // If no mapping found, return the /invalid.PDR<resource-ID>
++                // string
++                return "/invalid.PDR" + std::to_string(number);
++            }
++            catch (const std::exception&)
++            {
++                // If conversion fails, return original value
++                return input;
++            }
++        }
++    }
++    // Check for "%I" prefix
++    // Macro format: %I<resource-ID>
++    else if (input.length() >= 2 && input.substr(0, 2) == "%I")
++    {
++        // Extract substring after "%I" and convert to uint32
++        std::string numberStr = input.substr(2);
++        if (!numberStr.empty())
++        {
++            try
++            {
++                uint32_t number = std::stoul(numberStr);
++
++                if (params->resourceUriMap != nullptr)
++                {
++                    auto it = params->resourceUriMap->find(number);
++                    if (it != params->resourceUriMap->end())
++                    {
++                        // return the last URI segment after '/'
++                        std::string uri = it->second;
++                        size_t pos = uri.find_last_of('/');
++                        if (pos != std::string::npos && pos + 1 < uri.length())
++                        {
++                            return uri.substr(pos + 1);
++                        }
++                    }
++                }
++                // If no mapping found, return the invalid string
++                return "invalid";
++            }
++            catch (const std::exception&)
++            {
++                // If conversion fails, return original value
++                return input;
++            }
++        }
++    }
++    // Check for "%T" prefix
++    // Macro format: %T<resource-ID>.<n>
++    else if (input.length() >= 2 && input.substr(0, 2) == "%T")
++    {
++        // Extract substring after "%T" before the dot and convert to uint32
++        size_t dotPos = input.find('.');
++        if (dotPos != std::string::npos && dotPos > 2)
++        {
++            std::string resourceIdStr = input.substr(2, dotPos - 2);
++            std::string indexStr = input.substr(dotPos + 1);
++            if (!resourceIdStr.empty() && !indexStr.empty())
++            {
++                try
++                {
++                    uint32_t resourceId = std::stoul(resourceIdStr);
++                    size_t index = std::stoul(indexStr);
++
++                    if (params->actionUriMap != nullptr)
++                    {
++                        auto it = params->actionUriMap->find(resourceId);
++                        if (it != params->actionUriMap->end())
++                        {
++                            const auto& uriList = it->second;
++                            if (index < uriList.size())
++                            {
++                                // Return the URI at the specified index n
++                                return uriList[index];
++                            }
++                        }
++                    }
++                    // If no mapping found, return the
++                    // /invalid.<resource-ID>.<n> string
++                    return "/invalid." + std::to_string(resourceId) + "." +
++                           std::to_string(index);
++                }
++                catch (const std::exception&)
++                {
++                    // If conversion fails, return original value
++                    return input;
++                }
++            }
++        }
++    }
++
++    // Add more rules here as needed
++    // Future rules can be added like:
++    // if (input.substr(0, 3) == "%XX") { ... }
++
++    // If no rules match, return original value
++    return input;
++}
++
++// Macro for easy deferred binding conversion
++#define DEFERRED_BINDING(value, params)                                        \
++    convertDeferredBinding(value, params).c_str()
+ /**
+  * @brief Add a property name to output buffer.
+  *
+@@ -183,7 +329,7 @@ static int callbackString(const char* propertyName, const char* value,
+         reinterpret_cast<struct BejJsonParam*>(dataPtr);
+     addPropertyNameToOutput(params, propertyName);
+     params->output->push_back('\"');
+-    params->output->append(value);
++    params->output->append(DEFERRED_BINDING(value, params));
+     params->output->push_back('\"');
+     *params->isPrevAnnotated = false;
+     return 0;
+@@ -279,11 +425,11 @@ static int callbackResourceLink(const char* propertyName, uint64_t resourceId,
+     addPropertyNameToOutput(params, propertyName);
+ 
+     // Try to find URI for this resourceId
+-    if (params->resourceIdToUriMap != nullptr)
++    if (params->resourceUriMap != nullptr)
+     {
+         auto it =
+-            params->resourceIdToUriMap->find(static_cast<uint32_t>(resourceId));
+-        if (it != params->resourceIdToUriMap->end())
++            params->resourceUriMap->find(static_cast<uint32_t>(resourceId));
++        if (it != params->resourceUriMap->end())
+         {
+             // Found URI mapping, output the URI string
+             params->output->push_back('\"');
+@@ -371,7 +517,8 @@ static int stackPush(const struct BejStackProperty* const property,
+ int BejDecoderJson::decode(
+     const BejDictionaries& dictionaries,
+     const std::span<const uint8_t> encodedPldmBlock,
+-    const std::unordered_map<uint32_t, std::string>& resourceIdToUriMap)
++    const std::map<uint32_t, std::string>& resourceUriMap,
++    const std::map<uint32_t, std::vector<std::string>>& actionUriMap)
+ {
+     // Clear the previous output if any.
+     output.clear();
+@@ -412,7 +559,8 @@ int BejDecoderJson::decode(
+     struct BejJsonParam callbackData = {
+         .isPrevAnnotated = &isPrevAnnotated,
+         .output = &output,
+-        .resourceIdToUriMap = &resourceIdToUriMap,
++        .resourceUriMap = &resourceUriMap,
++        .actionUriMap = &actionUriMap,
+     };
+ 
+     return bejDecodePldmBlock(
+-- 
+2.34.1
+
+
+From 8663bb5400e3a0aae2b75b4e67bf33abd9cc1a47 Mon Sep 17 00:00:00 2001
+From: henryliu <henryliu@ami.com>
+Date: Thu, 16 Apr 2026 14:17:37 +0800
+Subject: [PATCH 3/7] Add boundary checks for offset update
+
+Upstream-Status: Inappropriate [AMI specific change]
+---
+ src/bej_decoder_core.c     | 25 ++++++++++++++++++++++---
+ src/bej_dictionary.c       | 12 ++++++++++++
+ src/bej_encoder_metadata.c | 23 ++++++++++++++++++-----
+ 3 files changed, 52 insertions(+), 8 deletions(-)
+
+diff --git a/src/bej_decoder_core.c b/src/bej_decoder_core.c
+index 4043f5c..b87f04b 100644
+--- a/src/bej_decoder_core.c
++++ b/src/bej_decoder_core.c
+@@ -176,7 +176,7 @@ static int bejGetDictionaryAndProperty(
+ 
+     int ret =
+         bejDictGetProperty(*dictionary, dictPropOffset, sequenceNumber, prop);
+-    if (ret == bejErrorUnknownProperty || schemaType == bejAnnotation)
++    if (ret == bejErrorUnknownProperty)
+     {
+         if (schemaType == bejAnnotation)
+         {
+@@ -383,11 +383,17 @@ static int bejHandleBejSet(struct BejHandleTypeFuncParam* params)
+     {
+         // Since this set is an annotated type, we need to advance the
+         // annotation dictionary for decoding the next segment.
+-        params->state.annoDictPropOffset = prop->childPointerOffset;
++        if (prop->childPointerOffset)
++        {
++            params->state.annoDictPropOffset = prop->childPointerOffset;
++        }
+     }
+     else
+     {
+-        params->state.mainDictPropOffset = prop->childPointerOffset;
++        if (prop->childPointerOffset)
++        {
++            params->state.mainDictPropOffset = prop->childPointerOffset;
++        }
+     }
+     return 0;
+ }
+@@ -785,6 +791,19 @@ static int bejDecode(const uint8_t* schemaDictionary,
+ 
+     while (params.state.encodedStreamOffset < streamLen)
+     {
++        // If we already consumed at least one tuple and the section stack is
++        // empty, root should already be closed. Any remaining bytes are
++        // trailing data and should not be decoded as extra tuples.
++        if (params.state.encodedStreamOffset > 0 &&
++            params.stackCallback->stackEmpty(params.stackDataPtr))
++        {
++            fprintf(stderr,
++                    "Trailing bytes detected after root section closes. "
++                    "offset=%u streamLen=%u remaining=%u\n",
++                    params.state.encodedStreamOffset, streamLen,
++                    streamLen - params.state.encodedStreamOffset);
++            break;
++        }
+         // Go to the next encoded segment in the encoded stream.
+         params.state.encodedSubStream =
+             enStream + params.state.encodedStreamOffset;
+diff --git a/src/bej_dictionary.c b/src/bej_dictionary.c
+index c0481b3..f9dc73e 100644
+--- a/src/bej_dictionary.c
++++ b/src/bej_dictionary.c
+@@ -111,6 +111,18 @@ const char* bejDictGetPropertyName(const uint8_t* dictionary,
+     {
+         return "";
+     }
++    // Boundary check: ensure nameOffset + nameLength stays within the
++    // dictionary buffer
++    const struct BejDictionaryHeader* header =
++        (const struct BejDictionaryHeader*)dictionary;
++    if ((uint32_t)nameOffset + nameLength > header->dictionarySize)
++    {
++        fprintf(stderr,
++                "[bejDictGetPropertyName] nameOffset=%u nameLength=%u exceeds "
++                "dictionarySize=%u — would read out of bounds\n",
++                nameOffset, nameLength, header->dictionarySize);
++        return "";
++    }
+     return (const char*)(dictionary + nameOffset);
+ }
+ 
+diff --git a/src/bej_encoder_metadata.c b/src/bej_encoder_metadata.c
+index 76f78c3..e4c08be 100644
+--- a/src/bej_encoder_metadata.c
++++ b/src/bej_encoder_metadata.c
+@@ -157,11 +157,24 @@ static int bejFindSeqNumAndChildDictOffset(
+                                        node->name, &property, NULL);
+     if (ret != 0)
+     {
+-        fprintf(stderr,
+-                "Failed to find dictionary entry for name %s. Search started "
+-                "at offset: %u. ret: %d\n",
+-                node->name, dictStartingOffset, ret);
+-        return ret;
++        // If the property is not found at the scoped offset, retry from the
++        // beginning of the dictionary — mirroring the decoder's fallback in
++        // bejGetDictionaryAndProperty().
++        uint16_t rootOffset = isAnnotation
++                                  ? bejDictGetFirstAnnotatedPropertyOffset()
++                                  : bejDictGetPropertyHeadOffset();
++        fprintf(
++            stderr,
++            "Property '%s' not found at offset= %u, retrying from dict root offset= %u\n",
++            node->name, dictStartingOffset, rootOffset);
++        ret = bejDictGetPropertyByName(dictionary, rootOffset, node->name,
++                                       &property, NULL);
++        if (ret != 0)
++        {
++            fprintf(stderr, "Failed to find dictionary entry for '%s'.\n",
++                    node->name);
++            return ret;
++        }
+     }
+ 
+     if (nodeDictionary != NULL)
+-- 
+2.34.1
+
+
+From 3e7b8741762769c07470a4a4e94bc66be20f0e4e Mon Sep 17 00:00:00 2001
+From: henryliu <henryliu@ami.com>
+Date: Tue, 7 Apr 2026 22:28:59 +0800
+Subject: [PATCH 4/7] Add bejResourceLink support for encoder
+
+Upstream-Status: Inappropriate [AMI specific change]
+---
+ include/libbej/bej_tree.h  | 41 ++++++++++++++++++++++++++++++++++++++
+ src/bej_encoder_core.c     | 21 +++++++++++++++++++
+ src/bej_encoder_metadata.c | 29 +++++++++++++++++++++++++++
+ src/bej_tree.c             | 24 ++++++++++++++++++++++
+ 4 files changed, 115 insertions(+)
+
+diff --git a/include/libbej/bej_tree.h b/include/libbej/bej_tree.h
+index 5a9ff89..cb607cf 100644
+--- a/include/libbej/bej_tree.h
++++ b/include/libbej/bej_tree.h
+@@ -114,6 +114,15 @@ struct RedfishPropertyLeafInt
+     int64_t value;
+ };
+ 
++/**
++ * @brief bejResourceLink type property node.
++ */
++struct RedfishPropertyLeafResourceLink
++{
++    struct RedfishPropertyLeaf leaf;
++    uint64_t value;
++};
++
+ /**
+  * @brief bejEnum type property node.
+  */
+@@ -309,6 +318,38 @@ void bejTreeUpdateNodeFlags(struct RedfishPropertyNode* node,
+ void* bejParentGoToNextChild(struct RedfishPropertyParent* parent,
+                              struct RedfishPropertyNode* currentChild);
+ 
++/**
++ * @brief Add a bejResourceLink type node to a parent node.
++ *
++ * @param[in] parent - a pointer to an initialized parent struct.
++ * @param[in] child - a pointer to an uninitialized bejResourceLink type node.
++ * @param[in] name - name of the bejResourceLink type property.
++ * @param[in] value - linked Redfish Resource PDR ID.
++ */
++void bejTreeAddResourceLink(struct RedfishPropertyParent* parent,
++                            struct RedfishPropertyLeafResourceLink* child,
++                            const char* name, uint64_t value);
++
++/**
++ * @brief Add a bejSet type parent node to a parent node.
++ *
++ * @param[in] parent - a pointer to an initialized parent struct.
++ * @param[in] child - a pointer to an uninitialized bejSet type node.
++ * @param[in] name - name of the bejSet type property.
++ */
++void bejTreeAddSetNode(struct RedfishPropertyParent* parent,
++                       struct RedfishPropertyParent* child, const char* name);
++
++/**
++ * @brief Add a bejArray type parent node to a parent node.
++ *
++ * @param[in] parent - a pointer to an initialized parent struct.
++ * @param[in] child - a pointer to an uninitialized bejArray type node.
++ * @param[in] name - name of the bejArray type property.
++ */
++void bejTreeAddArrayNode(struct RedfishPropertyParent* parent,
++                         struct RedfishPropertyParent* child, const char* name);
++
+ #ifdef __cplusplus
+ }
+ #endif
+diff --git a/src/bej_encoder_core.c b/src/bej_encoder_core.c
+index f1134f1..45091aa 100644
+--- a/src/bej_encoder_core.c
++++ b/src/bej_encoder_core.c
+@@ -178,6 +178,24 @@ int bejEncodeBejNull(struct RedfishPropertyLeafNull* node,
+     return bejEncodeNnint(node->leaf.metaData.vSize, output);
+ }
+ 
++/**
++ * @brief Encode a BejResourceLink type.
++ */
++static int bejEncodeBejResourceLink(
++    struct RedfishPropertyLeafResourceLink* node,
++    struct BejEncoderOutputHandler* output)
++{
++    // S: Encode Sequence number.
++    RETURN_IF_IERROR(
++        bejEncodeNnint(node->leaf.metaData.sequenceNumber, output));
++    // F: Add the format.
++    RETURN_IF_IERROR(bejEncodeFormat(&node->leaf.nodeAttr.format, output));
++    // L: Encode the value length.
++    RETURN_IF_IERROR(bejEncodeNnint(node->leaf.metaData.vSize, output));
++    // V: Encode ResourceID as nnint per bejResourceLink spec.
++    return bejEncodeNnint(node->value, output);
++}
++
+ /**
+  * @brief Encode the provided node.
+  */
+@@ -213,6 +231,9 @@ static int bejEncodeNode(void* node, struct BejEncoderOutputHandler* output)
+         case bejPropertyAnnotation:
+             RETURN_IF_IERROR(bejEncodeBejProAnno(node, output));
+             break;
++        case bejResourceLink:
++            RETURN_IF_IERROR(bejEncodeBejResourceLink(node, output));
++            break;
+         default:
+             fprintf(stderr, "Unsupported node type: %d\n",
+                     nodeInfo->format.principalDataType);
+diff --git a/src/bej_encoder_metadata.c b/src/bej_encoder_metadata.c
+index e4c08be..c37b3d4 100644
+--- a/src/bej_encoder_metadata.c
++++ b/src/bej_encoder_metadata.c
+@@ -218,6 +218,30 @@ static int bejUpdateIntMetaData(const struct BejDictionaries* dictionaries,
+     return 0;
+ }
+ 
++static int bejUpdateResourceLinkMetaData(
++    const struct BejDictionaries* dictionaries, const uint8_t* parentDictionary,
++    struct RedfishPropertyLeafResourceLink* node, uint16_t nodeIndex,
++    uint16_t dictStartingOffset)
++{
++    uint32_t sequenceNumber;
++    RETURN_IF_IERROR(bejFindSeqNumAndChildDictOffset(
++        dictionaries, parentDictionary, &node->leaf.nodeAttr, nodeIndex,
++        dictStartingOffset, &sequenceNumber, NULL, NULL));
++    node->leaf.metaData.sequenceNumber = sequenceNumber;
++
++    // Calculate the size for encoding this in a SFLV tuple.
++    // S: Size needed for encoding sequence number.
++    node->leaf.metaData.sflSize = bejNnintEncodingSizeOfUInt(sequenceNumber);
++    // F: Size of the format byte is 1.
++    node->leaf.metaData.sflSize += BEJ_TUPLE_F_SIZE;
++    // V: bejResourceLink value is nnint(ResourceID).
++    node->leaf.metaData.vSize = bejNnintEncodingSizeOfUInt(node->value);
++    // L: Length needed for the value nnint.
++    node->leaf.metaData.sflSize +=
++        bejNnintEncodingSizeOfUInt(node->leaf.metaData.vSize);
++    return 0;
++}
++
+ static int bejUpdateStringMetaData(
+     const struct BejDictionaries* dictionaries, const uint8_t* parentDictionary,
+     struct RedfishPropertyLeafString* node, uint16_t nodeIndex,
+@@ -471,6 +495,11 @@ static int bejUpdateLeafNodeMetaData(
+                 bejUpdateNullMetaData(dictionaries, parentDictionary, childPtr,
+                                       childIndex, dictStartingOffset));
+             break;
++        case bejResourceLink:
++            RETURN_IF_IERROR(bejUpdateResourceLinkMetaData(
++                dictionaries, parentDictionary, childPtr, childIndex,
++                dictStartingOffset));
++            break;
+         default:
+             fprintf(stderr, "Child type %u not supported\n",
+                     chNode->nodeAttr.format.principalDataType);
+diff --git a/src/bej_tree.c b/src/bej_tree.c
+index ff4a9a4..3523532 100644
+--- a/src/bej_tree.c
++++ b/src/bej_tree.c
+@@ -111,6 +111,30 @@ void bejTreeAddBool(struct RedfishPropertyParent* parent,
+     bejTreeLinkChildToParent(parent, child);
+ }
+ 
++void bejTreeAddResourceLink(struct RedfishPropertyParent* parent,
++                            struct RedfishPropertyLeafResourceLink* child,
++                            const char* name, uint64_t value)
++{
++    bejTreeInitChildNode((struct RedfishPropertyLeaf*)child, name,
++                         bejResourceLink);
++    child->value = value;
++    bejTreeLinkChildToParent(parent, child);
++}
++
++void bejTreeAddSetNode(struct RedfishPropertyParent* parent,
++                       struct RedfishPropertyParent* child, const char* name)
++{
++    bejTreeInitSet(child, name);
++    bejTreeLinkChildToParent(parent, &child->nodeAttr);
++}
++
++void bejTreeAddArrayNode(struct RedfishPropertyParent* parent,
++                         struct RedfishPropertyParent* child, const char* name)
++{
++    bejTreeInitArray(child, name);
++    bejTreeLinkChildToParent(parent, &child->nodeAttr);
++}
++
+ void bejTreeLinkChildToParent(struct RedfishPropertyParent* parent, void* child)
+ {
+     // A new node is added at the end of the list.
+-- 
+2.34.1
+
+
+From 25785de726f06a6669c8f022e361d42836178279 Mon Sep 17 00:00:00 2001
+From: henryliu1 <henryliu@ami.com>
+Date: Wed, 28 Oct 2026 20:56:12 +0800
+Subject: [PATCH 5/7] Fix-deferred-binding-and-bypass-verson-check
+
+Upstream-Status: Inappropriate [AMI specific change]
+---
+ src/bej_decoder_core.c   |  3 ++-
+ src/bej_decoder_json.cpp | 19 +++++++++++++++----
+ 2 files changed, 17 insertions(+), 5 deletions(-)
+
+diff --git a/src/bej_decoder_core.c b/src/bej_decoder_core.c
+index b87f04b..eaa8063 100644
+--- a/src/bej_decoder_core.c
++++ b/src/bej_decoder_core.c
+@@ -944,7 +944,8 @@ int bejDecodePldmBlock(const struct BejDictionaries* dictionaries,
+     {
+         fprintf(stderr, "Bej decoder doesn't support the bej version: %u\n",
+                 pldmHeader->bejVersion);
+-        return bejErrorNotSuppoted;
++        // Bypass version check for OT-PLDM
++        // return bejErrorNotSuppoted;
+     }
+ 
+     if (pldmHeader->schemaClass == bejAnnotationSchemaClass)
+diff --git a/src/bej_decoder_json.cpp b/src/bej_decoder_json.cpp
+index ce471dc..016f237 100644
+--- a/src/bej_decoder_json.cpp
++++ b/src/bej_decoder_json.cpp
+@@ -41,8 +41,14 @@ static std::string convertDeferredBinding(const char* value,
+     // Macro format: %L<resource-ID>
+     else if (input.length() >= 2 && input.substr(0, 2) == "%L")
+     {
+-        // Extract substring after "%L" and convert to uint32
+-        std::string numberStr = input.substr(2);
++        // Extract substring after "%L". If it contains '/', treat the
++        // remainder (starting with '/') as postfix to append to the URI.
++        std::string RidAndPostfix = input.substr(2);
++        size_t slashPos = RidAndPostfix.find('/');
++        std::string numberStr = RidAndPostfix.substr(0, slashPos);
++        std::string postfix = (slashPos == std::string::npos)
++                                  ? ""
++                                  : RidAndPostfix.substr(slashPos);
+         if (!numberStr.empty())
+         {
+             try
+@@ -54,7 +60,7 @@ static std::string convertDeferredBinding(const char* value,
+                     auto it = params->resourceUriMap->find(number);
+                     if (it != params->resourceUriMap->end())
+                     {
+-                        return it->second;
++                        return it->second + postfix;
+                     }
+                 }
+                 // If no mapping found, return the /invalid.PDR<resource-ID>
+@@ -147,7 +153,12 @@ static std::string convertDeferredBinding(const char* value,
+             }
+         }
+     }
+-
++    // Check for %S prefix
++    // Macro format: %S
++    else if (input.length() >= 2 && input.substr(0, 2) == "%S")
++    {
++        return "/redfish/v1/Systems/system";
++    }
+     // Add more rules here as needed
+     // Future rules can be added like:
+     // if (input.substr(0, 3) == "%XX") { ... }
+-- 
+2.34.1
+
+
+From 5efb332c2ce33bbfb47a362bf780998729462519 Mon Sep 17 00:00:00 2001
+From: henryliu1 <henryliu@ami.com>
+Date: Thu, 3 Dec 2026 22:04:19 +0800
+Subject: [PATCH 6/7] Add deferred binding support : %C, %M
+
+Upstream-Status: Inappropriate [AMI specific change]
+---
+ include/libbej/bej_decoder_json.hpp | 23 ++++++++++++++++-------
+ src/bej_decoder_json.cpp            | 26 +++++++++++++++++++-------
+ 2 files changed, 35 insertions(+), 14 deletions(-)
+
+diff --git a/include/libbej/bej_decoder_json.hpp b/include/libbej/bej_decoder_json.hpp
+index ac39586..851a517 100644
+--- a/include/libbej/bej_decoder_json.hpp
++++ b/include/libbej/bej_decoder_json.hpp
+@@ -11,6 +11,18 @@
+ namespace libbej
+ {
+ 
++/**
++ * @brief Context data used by the decoder to resolve deferred bindings.
++ *
++ * The maps are referenced, not copied, and must outlive the decode() call.
++ */
++struct BejDecoderContext
++{
++    const std::map<uint32_t, std::string>& resourceUriMap;
++    const std::map<uint32_t, std::vector<std::string>>& actionUriMap;
++    std::string mainChassisId;
++};
++
+ /**
+  * @brief Class for decoding RDE BEJ to a JSON output.
+  */
+@@ -22,15 +34,12 @@ class BejDecoderJson
+      *
+      * @param[in] dictionaries - dictionaries needed for decoding.
+      * @param[in] encodedPldmBlock - encoded PLDM block.
+-     * @param[in] resourceUriMap - mapping of resource IDs to URIs.
+-     * @param[in] actionUriMap - mapping of resource IDs to Action URIs.
++     * @param[in] context - context from BMC which needed by deferred bindings.
+      * @return 0 if successful.
+      */
+-    int decode(
+-        const BejDictionaries& dictionaries,
+-        const std::span<const uint8_t> encodedPldmBlock,
+-        const std::map<uint32_t, std::string>& resourceUriMap,
+-        const std::map<uint32_t, std::vector<std::string>>& actionUriMap);
++    int decode(const BejDictionaries& dictionaries,
++               const std::span<const uint8_t> encodedPldmBlock,
++               const BejDecoderContext& context);
+ 
+     /**
+      * @brief Get the JSON output related to the latest call to decode.
+diff --git a/src/bej_decoder_json.cpp b/src/bej_decoder_json.cpp
+index 016f237..43e8ed0 100644
+--- a/src/bej_decoder_json.cpp
++++ b/src/bej_decoder_json.cpp
+@@ -13,6 +13,7 @@ struct BejJsonParam
+     std::string* output;
+     const std::map<uint32_t, std::string>* resourceUriMap;
+     const std::map<uint32_t, std::vector<std::string>>* actionUriMap;
++    const std::string* mainChassisId;
+ };
+ 
+ /**
+@@ -159,6 +160,18 @@ static std::string convertDeferredBinding(const char* value,
+     {
+         return "/redfish/v1/Systems/system";
+     }
++    // Check for "%M" prefix
++    // Macro format: %M<postfix> -> /redfish/v1/$metadata<postfix>
++    else if (input.length() >= 2 && input.substr(0, 2) == "%M")
++    {
++        return "/redfish/v1/$metadata" + input.substr(2);
++    }
++    // Check for "%C" prefix
++    // Macro format: %C<postfix> -> <mainChassisId><postfix>
++    else if (input.length() >= 2 && input.substr(0, 2) == "%C")
++    {
++        return "/redfish/v1/Chassis/" + *params->mainChassisId + input.substr(2);
++    }
+     // Add more rules here as needed
+     // Future rules can be added like:
+     // if (input.substr(0, 3) == "%XX") { ... }
+@@ -525,11 +538,9 @@ static int stackPush(const struct BejStackProperty* const property,
+     return 0;
+ }
+ 
+-int BejDecoderJson::decode(
+-    const BejDictionaries& dictionaries,
+-    const std::span<const uint8_t> encodedPldmBlock,
+-    const std::map<uint32_t, std::string>& resourceUriMap,
+-    const std::map<uint32_t, std::vector<std::string>>& actionUriMap)
++int BejDecoderJson::decode(const BejDictionaries& dictionaries,
++                           const std::span<const uint8_t> encodedPldmBlock,
++                           const BejDecoderContext& context)
+ {
+     // Clear the previous output if any.
+     output.clear();
+@@ -570,8 +581,9 @@ int BejDecoderJson::decode(
+     struct BejJsonParam callbackData = {
+         .isPrevAnnotated = &isPrevAnnotated,
+         .output = &output,
+-        .resourceUriMap = &resourceUriMap,
+-        .actionUriMap = &actionUriMap,
++        .resourceUriMap = &context.resourceUriMap,
++        .actionUriMap = &context.actionUriMap,
++        .mainChassisId = &context.mainChassisId,
+     };
+ 
+     return bejDecodePldmBlock(
+-- 
+2.34.1
+
+
+From 761d30193efc6ad92c54ce5e14312725786e8fc2 Mon Sep 17 00:00:00 2001
+From: henryliu1 <henryliu@ami.com>
+Date: Mon, 7 Dec 2026 17:42:42 +0800
+Subject: [PATCH 7/7] OT security fix
+
+Upstream-Status: Inappropriate [AMI specific change]
+---
+ src/bej_decoder_core.c   | 89 +++++++++++++++++++++++++++++++++++++++-
+ src/bej_decoder_json.cpp |  9 +++-
+ src/bej_dictionary.c     |  6 +++
+ 3 files changed, 101 insertions(+), 3 deletions(-)
+
+diff --git a/src/bej_decoder_core.c b/src/bej_decoder_core.c
+index eaa8063..3b942ea 100644
+--- a/src/bej_decoder_core.c
++++ b/src/bej_decoder_core.c
+@@ -83,6 +83,44 @@ static void bejGetLocalBejSFLVOffsets(const uint8_t* enSegment,
+     offsets->valueOffset = valueOffset;
+ }
+ 
++/**
++ * @brief Check that the S, F and L fields of the SFLV tuple at the start of
++ * enSegment lie within the remaining encoded stream.
++ *
++ * Must be called before the SFLV header is parsed, since parsing reads the
++ * nnint sizes from the untrusted stream.
++ *
++ * @param[in] enSegment - start of the tuple.
++ * @param[in] remaining - number of bytes left in the stream from enSegment.
++ * @return true if the whole SFLV header is inside the stream.
++ */
++static bool bejIsSFLVHeaderInBounds(const uint8_t* enSegment,
++                                    uint32_t remaining)
++{
++    // Layout: [S size][S][F][L size][L]
++    if (remaining < sizeof(uint8_t))
++    {
++        return false;
++    }
++    const uint32_t seqSize = *enSegment;
++    if (seqSize > sizeof(uint64_t))
++    {
++        return false;
++    }
++    const uint32_t valueLenSizeOffset =
++        sizeof(uint8_t) + seqSize + sizeof(uint8_t);
++    if (remaining <= valueLenSizeOffset)
++    {
++        return false;
++    }
++    const uint32_t valueLenSize = *(enSegment + valueLenSizeOffset);
++    if (valueLenSize > sizeof(uint64_t))
++    {
++        return false;
++    }
++    return remaining >= valueLenSizeOffset + sizeof(uint8_t) + valueLenSize;
++}
++
+ /**
+  * @brief Initialize sflv struct in params struct.
+  *
+@@ -719,9 +757,29 @@ static int bejHandleBejResourceLink(struct BejHandleTypeFuncParam* params)
+     }
+     else
+     {
++        // This branch is only reached when valueLength >= 1, so reading the
++        // nnint size byte value[0] is within the value. The explicit check
++        // keeps that invariant local to this read.
++        if (params->sflv.valueLength < sizeof(uint8_t))
++        {
++            return bejErrorInvalidSize;
++        }
+         // ResourceLink value is an nnint representing the ResourceID
+         // of Redfish Resource PDR for linked schema
+-        uint64_t resourceId = bejGetNnint(params->sflv.value);
++        const uint8_t nnintPayloadSize = params->sflv.value[0];
++        const uint32_t nnintTotalSize =
++            (uint32_t)nnintPayloadSize + sizeof(uint8_t);
++        if (nnintPayloadSize > sizeof(uint64_t) ||
++            params->sflv.valueLength < nnintTotalSize)
++        {
++            fprintf(stderr,
++                    "Invalid ResourceLink nnint. valueLength=%u "
++                    "nnintPayloadSize=%u\n",
++                    params->sflv.valueLength, nnintPayloadSize);
++            return bejErrorInvalidSize;
++        }
++        uint64_t resourceId = bejGetUnsignedInteger(
++            params->sflv.value + sizeof(uint8_t), nnintPayloadSize);
+ 
+         // Check if the callback for ResourceLink exists
+         if (params->decodedCallback->callbackResourceLink != NULL)
+@@ -807,8 +865,37 @@ static int bejDecode(const uint8_t* schemaDictionary,
+         // Go to the next encoded segment in the encoded stream.
+         params.state.encodedSubStream =
+             enStream + params.state.encodedStreamOffset;
++        // The SFLV header is parsed from untrusted bytes, so make sure it is
++        // entirely inside the stream before parsing it.
++        if (!bejIsSFLVHeaderInBounds(
++                params.state.encodedSubStream,
++                streamLen - params.state.encodedStreamOffset))
++        {
++            fprintf(stderr,
++                    "SFLV header exceeds the encoded stream. offset=%u "
++                    "streamLen=%u\n",
++                    params.state.encodedStreamOffset, streamLen);
++            return bejErrorInvalidSize;
++        }
+         bejInitSFLVStruct(&params);
+ 
++        // The SFLV header is already known to be inside the stream, but
++        // valueLength comes from the stream and is untrusted. Make sure the
++        // value lies inside the stream before any handler reads it. Use 64-bit
++        // math so a large valueLength cannot wrap around.
++        if ((uint64_t)params.state.encodedStreamOffset +
++                (uint64_t)(params.sflv.value - params.state.encodedSubStream) +
++                params.sflv.valueLength >
++            streamLen)
++        {
++            fprintf(stderr,
++                    "SFLV value exceeds the encoded stream. offset=%u "
++                    "valueLength=%u streamLen=%u\n",
++                    params.state.encodedStreamOffset, params.sflv.valueLength,
++                    streamLen);
++            return bejErrorInvalidSize;
++        }
++
+         if (params.sflv.format.readOnlyProperty)
+         {
+             RETURN_IF_CALLBACK_IERROR(
+diff --git a/src/bej_decoder_json.cpp b/src/bej_decoder_json.cpp
+index 43e8ed0..4f9f7f7 100644
+--- a/src/bej_decoder_json.cpp
++++ b/src/bej_decoder_json.cpp
+@@ -26,7 +26,11 @@ struct BejJsonParam
+ static std::string convertDeferredBinding(const char* value,
+                                           struct BejJsonParam* params)
+ {
+-    if (value == nullptr || value[0] != '%')
++    if (value == nullptr)
++    {
++        return std::string();
++    }
++    if (value[0] != '%')
+     {
+         return std::string(value);
+     }
+@@ -170,7 +174,8 @@ static std::string convertDeferredBinding(const char* value,
+     // Macro format: %C<postfix> -> <mainChassisId><postfix>
+     else if (input.length() >= 2 && input.substr(0, 2) == "%C")
+     {
+-        return "/redfish/v1/Chassis/" + *params->mainChassisId + input.substr(2);
++        return "/redfish/v1/Chassis/" + *params->mainChassisId +
++               input.substr(2);
+     }
+     // Add more rules here as needed
+     // Future rules can be added like:
+diff --git a/src/bej_dictionary.c b/src/bej_dictionary.c
+index f9dc73e..0f09545 100644
+--- a/src/bej_dictionary.c
++++ b/src/bej_dictionary.c
+@@ -115,6 +115,12 @@ const char* bejDictGetPropertyName(const uint8_t* dictionary,
+     // dictionary buffer
+     const struct BejDictionaryHeader* header =
+         (const struct BejDictionaryHeader*)dictionary;
++    if (header->dictionarySize < sizeof(struct BejDictionaryHeader))
++    {
++        fprintf(stderr, "[bejDictGetPropertyName] invalid dictionarySize=%u\n",
++                header->dictionarySize);
++        return "";
++    }
+     if ((uint32_t)nameOffset + nameLength > header->dictionarySize)
+     {
+         fprintf(stderr,
+-- 
+2.34.1
+

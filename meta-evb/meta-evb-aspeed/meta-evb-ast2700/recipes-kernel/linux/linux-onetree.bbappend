@@ -18,7 +18,9 @@ SRC_URI:append = " file://iproute2.cfg "
 SRC_URI:append = " file://iproute.cfg "
 SRC_URI:append = " file://bond.cfg "
 SRC_URI:append = " file://aspeed-g7/ "
+SRC_URI:append = " ${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-sw-emmc', ' file://dts-evb-ast2700-default/aspeed-evb-flash-layout-sw-emmc.dtsi', '', d)}"
 SRC_URI:append = " file://0001-Fix-spi-driver-issue.patch " 
+SRC_URI:append = " file://aspeed_mailbox.cfg "
 
 # RS-485: driver support lives in-tree behind CONFIG_SERIAL_8250_ASPEED_RS485.
 # Enabled family-wide via MACHINE_FEATURES "onetree-rs485" (set in layer.conf); DTS in meta-ast2700.
@@ -37,4 +39,10 @@ SRC_URI:append:ast2700-default = " ${@bb.utils.contains('IMAGE_FEATURES', 'onetr
 do_kernel_configme:prepend() {
     install -d ${S}/arch/arm64/configs
     cp ${UNPACKDIR}/aspeed-g7/aspeed_g7_defconfig ${S}/arch/arm64/configs/
+}
+
+do_compile:prepend() {
+    if ${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-sw-emmc', 'true', 'false', d)}; then
+        cp ${UNPACKDIR}/dts-evb-ast2700-default/aspeed-evb-flash-layout-sw-emmc.dtsi ${S}/arch/arm64/boot/dts/aspeed/aspeed-evb-flash-layout-128.dtsi
+    fi
 }

@@ -1,0 +1,66 @@
+From: AMI <ami@ami.com>
+Subject: [PATCH] timedated: persist timezone set via timedatectl across restart
+
+ensure_timezone() (added by 0004/0005) treats /etc/timezone as the persisted
+timezone and, whenever systemd-timedated starts, re-links /etc/localtime to
+the zone stored there. SetTimezone (timedatectl set-timezone) only updated the
+/etc/localtime symlink, so /etc/timezone kept the old value and the new
+timezone was reverted on the next systemd-timedated restart. The WebUI path
+was unaffected because bmcweb writes /etc/timezone itself.
+
+Write /etc/timezone together with /etc/localtime in SetTimezone.
+
+Upstream-Status: Inappropriate [AMI specific]
+
+---
+--- a/src/timedate/timedated.c
++++ b/src/timedate/timedated.c
+@@ -292,9 +292,26 @@
+         return 0;
+ }
+ 
++static int context_write_data_etc_timezone(Context *c) {
++        int r;
++
++        assert(c);
++
++        /* get_timezone()/ensure_timezone() treat /etc/timezone as the persisted timezone and re-link
++         * /etc/localtime from it whenever timedated starts. Keep it in sync with /etc/localtime here,
++         * otherwise a timezone set via SetTimezone (timedatectl) is reverted on service restart. */
++        r = write_string_file("/etc/timezone", isempty(c->zone) ? "UTC" : c->zone,
++                              WRITE_STRING_FILE_CREATE|WRITE_STRING_FILE_TRUNCATE|WRITE_STRING_FILE_ATOMIC);
++        if (r < 0)
++                return log_error_errno(r, "Failed to write /etc/timezone: %m");
++
++        return 0;
++}
++
+ static int context_write_data_timezone(Context *c) {
+         _cleanup_free_ char *p = NULL;
+         const char *source;
++        int r;
+ 
+         assert(c);
+ 
+@@ -310,7 +327,7 @@
+                         if (unlink("/etc/localtime") < 0 && errno != ENOENT)
+                                 return -errno;
+ 
+-                        return 0;
++                        return context_write_data_etc_timezone(c);
+                 }
+ 
+                 source = "../usr/share/zoneinfo/UTC";
+@@ -322,7 +339,11 @@
+                 source = p;
+         }
+ 
+-        return symlink_atomic(source, "/etc/localtime");
++        r = symlink_atomic(source, "/etc/localtime");
++        if (r < 0)
++                return r;
++
++        return context_write_data_etc_timezone(c);
+ }
+ 
+ static int context_write_data_local_rtc(Context *c) {

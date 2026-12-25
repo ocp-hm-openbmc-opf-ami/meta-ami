@@ -1,7 +1,7 @@
 FILESEXTRAPATHS:prepend := "${THISDIR}/${PN}:"
 
 EXTRA_OEMESON:append = " \
-    -Dredfish-provisioning-feature=enabled \
+    ${@bb.utils.contains_any('IMAGE_FEATURES', 'onetree-intel-pfr onetree-ami-pfr', ' -Dredfish-provisioning-feature=enabled', '', d)} \
     ${@bb.utils.contains('BBFILE_COLLECTIONS', 'evb-ast2600', ' -Dupdate_timeout=30','', d)} \
 "
 
@@ -15,11 +15,7 @@ GROUPADD_PARAM:${PN}:append = ";redfish-hostiface"
 
 SRC_URI = "git://git.ami.com/core/ami-bmc/one-tree/core/bmcweb;branch=master;protocol=https;name=override;"
 SRCREV_FORMAT = "override"
-SRCREV_override = "92bf9b97671dbf6e0bcb1ec30a1a248efc35c874"
-
-#EXTRA_OEMESON += "${@bb.utils.contains('IMAGE_FSTYPES', 'intel-pfr', '-Dintel-pfr=enabled',' ', d)}"
-#EXTRA_OEMESON += "${@bb.utils.contains('BBFILE_COLLECTIONS', 'meta-mgx','-Dredfish-intel-feature=enabled','', d)}"
-#EXTRA_OEMESON += "${@bb.utils.contains('BBFILE_COLLECTIONS', 'mtmitchell-layer', '-Dredfish-intel-feature=enabled', '', d)}"
+SRCREV_override = "f80e45286674d88d67635ec1d38d88acb74309b2"
 
 DEPENDS += "phosphor-snmp"
 
@@ -40,7 +36,7 @@ python () {
 
 # To update configuration using ODS tool
 python () {
-    for k in d.keys():
+    for k in sorted(d.keys()):
         if k.startswith("BMCWEB_"):
             v = d.getVar(k)
             if v is None:

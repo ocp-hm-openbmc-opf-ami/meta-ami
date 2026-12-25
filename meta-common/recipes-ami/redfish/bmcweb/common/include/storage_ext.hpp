@@ -5,7 +5,7 @@
 #include "redfish-core/lib/storage.hpp"
 #include "registries/privilege_registry.hpp"
 #ifdef ONETREE_RTP
-#include "ext/lib/rep/storage_header.hpp" //Added this header file to call the BiosStorageInstance from the existing route using REP macro
+#include "ext/lib/rep/storage.hpp" //Added this header file to call the BiosStorageInstance from the existing route using REP macro
 #endif
 
 #if (defined(ONETREE_NVME)) || defined(ONETREE_NVMEBASIC) ||                   \
@@ -197,7 +197,13 @@ inline void handleSystemsStorageGet(
     {
         if (storageId.find("StorageUnit_") != std::string::npos)
         {
-            redfish::handleStorageRep(asyncResp, systemName, storageId);
+            handleStorageRep(asyncResp, systemName,
+                                                    storageId);
+            return;
+        }
+        if (storageId.find("RDE") != std::string::npos)
+        {
+            OperationRDEInstance(asyncResp, req);
             return;
         }
     }
@@ -210,6 +216,34 @@ inline void handleSystemsStorageGet(
                         storageId));
 }
 
+inline void handleSystemsStoragePatch(
+    App& app, const crow::Request& req,
+    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,
+    const std::string& systemName,
+    [[maybe_unused]] const std::string& storageId)
+{
+    asyncResp->res.clearHeader(boost::beast::http::field::allow);
+    if (!redfish::setUpRedfishRoute(app, req, asyncResp))
+    {
+        return;
+    }
+    if (!system_utils::validateSystemName(asyncResp, systemName))
+    {
+        return;
+    }
+#ifdef ONETREE_RTP
+    if (storageId.find("RDE") != std::string::npos)
+    {
+        asyncResp->res.addHeader("Allow", "GET, PATCH");
+        OperationRDEInstance(asyncResp, req);
+        return;
+    }
+#endif
+
+    asyncResp->res.addHeader("Allow", "GET");
+    messages::operationNotAllowed(asyncResp->res);
+    return;
+}
 inline void requestRoutesStorage(App& app)
 {
     BMCWEB_ROUTE(app, "/redfish/v1/Systems/<str>/Storage/<str>/")
@@ -218,8 +252,12 @@ inline void requestRoutesStorage(App& app)
             std::bind_front(handleSystemsStorageGet, std::ref(app)));
 
     BMCWEB_ROUTE(app, "/redfish/v1/Systems/<str>/Storage/<str>/")
-        .methods(boost::beast::http::verb::post,
-                 boost::beast::http::verb::patch, boost::beast::http::verb::put,
+        .privileges(redfish::privileges::patchStorage)
+        .methods(boost::beast::http::verb::patch)(
+            std::bind_front(handleSystemsStoragePatch, std::ref(app)));
+
+    BMCWEB_ROUTE(app, "/redfish/v1/Systems/<str>/Storage/<str>/")
+        .methods(boost::beast::http::verb::post, boost::beast::http::verb::put,
                  boost::beast::http::verb::delete_)(
             [&app](const crow::Request& /* req */,
                    const std::shared_ptr<bmcweb::AsyncResp>& asyncResp,

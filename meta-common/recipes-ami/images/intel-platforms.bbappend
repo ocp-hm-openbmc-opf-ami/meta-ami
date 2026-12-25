@@ -37,4 +37,28 @@ ROOTFS_POSTPROCESS_COMMAND += "${@bb.utils.contains('IMAGE_FEATURES', 'onetree-r
 
 ROOTFS_POSTPROCESS_COMMAND += "write_flash_size_to_file; "
 
+inherit qemu
+
+# Generate fipsmodule.cnf at build time by running the target openssl under
+# qemu-user, so no first-boot (run-postinsts) step is needed on the read-only rootfs.
+do_rootfs[depends] += "qemu-native:do_populate_sysroot"
+
+install_openssl_fips_module() {
+    fips_so="${IMAGE_ROOTFS}${libdir}/ossl-modules/fips.so"
+    [ -f "${fips_so}" ] || return 0
+
+    install -d ${IMAGE_ROOTFS}${sysconfdir}/ssl
+    OPENSSL_MODULES="${IMAGE_ROOTFS}${libdir}/ossl-modules" OPENSSL_CONF=/dev/null \
+        ${@qemu_target_binary(d)} -L ${IMAGE_ROOTFS} \
+        -E LD_LIBRARY_PATH=${IMAGE_ROOTFS}${libdir}:${IMAGE_ROOTFS}${base_libdir} \
+        ${IMAGE_ROOTFS}${bindir}/openssl fipsinstall -module ${fips_so} \
+        -out ${IMAGE_ROOTFS}${sysconfdir}/ssl/fipsmodule.cnf -provider_name fips \
+        > ${T}/fipsinstall.log 2>&1 || {
+            cat ${T}/fipsinstall.log
+            bbfatal "openssl fipsinstall failed while building the image"
+        }
+}
+
+ROOTFS_POSTPROCESS_COMMAND += "${@bb.utils.contains('OPENSSL_FIPS_SUPPORT', 'enabled', 'install_openssl_fips_module; ', '', d)}"
+
 inherit obmc-onetree-apps

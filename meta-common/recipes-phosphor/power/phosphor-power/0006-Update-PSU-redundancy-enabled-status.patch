@@ -1,0 +1,205 @@
+From: saravananm <saravananm@ami.com>
+Date: Wed, 11 Nov 2026 02:22:05 +0530
+Subject: [PATCH] power-supply: Update PSU redundancy enabled status
+
+Reuse the existing presence and fault checks to update
+PowerSupplyRedundancyEnabled on the Settings service.
+
+Enable the property when exactly two PSUs are present and either both are
+healthy or one is healthy and the other has an input fault. Reject other
+faults while allowing PGOOD loss associated with an input fault.
+
+On SOLUM_PSU builds PowerSupply::present is not refreshed from a presence
+GPIO, so count present PSUs from psuMonitors[].isConnected (PMBus in1_input
+accessibility tracked by PSUManager::analyze()) instead of isPresent().
+
+Write the property only when the computed value changes and log a D-Bus
+write failure once, so the monitoring loop does not issue a blocking call
+every cycle. Existing fault detection and brownout handling are unchanged.
+
+Upstream-Status: Inappropriate [AMI specific change]
+---
+ phosphor-power-supply/README.md       | 15 ++++++++++
+ phosphor-power-supply/power_supply.cpp | 22 ++++++++++++++++------
+ phosphor-power-supply/psu_manager.cpp | 71 +++++++++++++++++++++++++++++++++++
+ phosphor-power-supply/psu_manager.hpp | 10 +++++++
+ 4 files changed, 112 insertions(+), 6 deletions(-)
+
+diff --git a/phosphor-power-supply/power_supply.cpp b/phosphor-power-supply/power_supply.cpp
+--- a/phosphor-power-supply/power_supply.cpp
++++ b/phosphor-power-supply/power_supply.cpp
+@@ -1006,11 +1006,21 @@ void PowerSupply::updateInventory()
+     lg2::debug("updateInventory() inventoryPath: {INVENTORY_PATH}",
+                "INVENTORY_PATH", inventoryPath);
+-#ifdef SOLUM_PSU
+-    fwVersion = pmbusIntf->readString("mfr_revision", Type::HwmonDeviceDebug);
+-    modelName = pmbusIntf->readString("mfr_model", Type::HwmonDeviceDebug);
+-    sparePart = pmbusIntf->readString("mfr_serial", Type::HwmonDeviceDebug);
+-#endif
+-
+     if (present)
+     {
++#ifdef SOLUM_PSU
++        try
++        {
++            fwVersion = pmbusIntf->readString(
++                "mfr_revision", Type::HwmonDeviceDebug);
++            modelName = pmbusIntf->readString(
++                "mfr_model", Type::HwmonDeviceDebug);
++            sparePart = pmbusIntf->readString(
++                "mfr_serial", Type::HwmonDeviceDebug);
++        }
++        catch (const ReadFailure& e)
++        {
++            lg2::error("Failed to read inventory for {PATH}: {ERROR}",
++                       "PATH", inventoryPath, "ERROR", e.what());
++        }
++#endif
+         // TODO: non-IBM inventory updates?
+diff --git a/phosphor-power-supply/README.md b/phosphor-power-supply/README.md
+index d26217d..ba86e44 100644
+--- a/phosphor-power-supply/README.md
++++ b/phosphor-power-supply/README.md
+@@ -37,3 +37,18 @@ The `Name` property under the IBMCFFPSConnector interface(s) will be used to
+ create an inventory path for the power supply. This inventory path is used as
+ part of the power supply presence detection, reading the `Present` property
+ under this path.
++
++## Redundancy status
++
++The monitor updates `PowerSupplyRedundancyEnabled` on
++`xyz.openbmc_project.Settings` at
++`/xyz/openbmc_project/control/power_supply_redundancy`, using the
++`xyz.openbmc_project.Control.PowerSupplyRedundancy` interface.
++The property must be writable by the monitor.
++
++The value is true when exactly two PSUs are present and either both are healthy
++or one is healthy and the other has an input/VIN undervoltage fault. Other
++faults, two failed PSUs, or any other present count produce false. PGOOD loss
++on the PSU with an input fault is allowed. Existing PSU fault detection and
++brownout handling are unchanged. The status is written only when it changes,
++and a failed write is logged once until a write succeeds.
+diff --git a/phosphor-power-supply/psu_manager.cpp b/phosphor-power-supply/psu_manager.cpp
+index 6d97e8b..59e3f2b 100644
+--- a/phosphor-power-supply/psu_manager.cpp
++++ b/phosphor-power-supply/psu_manager.cpp
+@@ -1031,6 +1031,7 @@ void PSUManager::analyze()
+         psu->analyze();
+     }
+ 
++    updateRedundancyStatus();
+     analyzeBrownout();
+ 
+     // Only perform individual PSU analysis if power is on and a brownout has
+@@ -1229,6 +1230,76 @@ void PSUManager::analyze()
+     }
+ }
+ 
++void PSUManager::updateRedundancyStatus()
++{
++    size_t presentCount = 0;
++    size_t faultedCount = 0;
++    bool otherFault = false;
++#ifdef SOLUM_PSU
++    // PowerSupply::present is no longer refreshed from a presence GPIO, so use
++    // PMBus accessibility tracked by analyze() as the presence indicator.
++    for (const auto& monitor : psuMonitors)
++    {
++        if (monitor.isConnected)
++        {
++            ++presentCount;
++        }
++    }
++#endif
++    for (const auto& psu : psus)
++    {
++        if (!psu->isPresent())
++        {
++            continue;
++        }
++#ifndef SOLUM_PSU
++        ++presentCount;
++#endif
++        const bool acLost = psu->hasInputFault() || psu->hasVINUVFault();
++        if (psu->isFaulted())
++        {
++            ++faultedCount;
++        }
++        // PGOOD loss is expected while AC is lost.
++        otherFault |= psu->hasCommFault() || psu->hasVoutOVFault() ||
++                      psu->hasIoutOCFault() || psu->hasVoutUVFault() ||
++                      psu->hasFanFault() || psu->hasTempFault() ||
++                      psu->hasMFRFault() ||
++                      (psu->hasPgoodFault() && !acLost);
++    }
++    const size_t normalCount =
++        presentCount > faultedCount ? presentCount - faultedCount : 0;
++
++    bool enabled = presentCount == 2 && normalCount > 0 && !otherFault;
++    if (lastRedundancyStatus && *lastRedundancyStatus == enabled)
++    {
++        return;
++    }
++    lg2::info(
++        "PSU redundancy enabled: {ENABLED}, present: {PRESENT}, faulted: {FAULTED}, otherFault: {OTHER_FAULT}",
++        "ENABLED", enabled, "PRESENT", presentCount, "FAULTED", faultedCount,
++        "OTHER_FAULT", otherFault);
++    try
++    {
++        util::setProperty(
++            "xyz.openbmc_project.Control.PowerSupplyRedundancy",
++            "PowerSupplyRedundancyEnabled",
++            "/xyz/openbmc_project/control/power_supply_redundancy",
++            "xyz.openbmc_project.Settings", bus, enabled);
++        lastRedundancyStatus = enabled;
++        redundancyErrLogged = false;
++    }
++    catch (const sdbusplus::exception_t& e)
++    {
++        if (!redundancyErrLogged)
++        {
++            lg2::error("Failed to update PSU redundancy status: {ERROR}",
++                       "ERROR", e.what());
++            redundancyErrLogged = true;
++        }
++    }
++}
++
+ void PSUManager::analyzeBrownout()
+ {
+     // Count number of power supplies failing
+diff --git a/phosphor-power-supply/psu_manager.hpp b/phosphor-power-supply/psu_manager.hpp
+index 268b2b9..83479a2 100644
+--- a/phosphor-power-supply/psu_manager.hpp
++++ b/phosphor-power-supply/psu_manager.hpp
+@@ -12,6 +12,8 @@
+ #include <sdeventplus/utility/timer.hpp>
+ #include <xyz/openbmc_project/State/Decorator/PowerSystemInputs/server.hpp>
+ 
++#include <optional>
++
+ #ifdef SOLUM_PSU
+ #include <boost/asio/io_context.hpp>
+ #include <sdbusplus/asio/connection.hpp>
+@@ -216,6 +218,8 @@ class PSUManager
+      */
+     void analyze();
+ 
++    void updateRedundancyStatus();
++
+     /**
+      * @brief Analyze the set of the power supplies for a brownout failure. Log
+      * error when necessary, clear brownout condition when window has passed.
+@@ -232,6 +236,12 @@ class PSUManager
+     /** @brief True if an error for a brownout has already been logged. */
+     bool brownoutLogged = false;
+ 
++    /** @brief Last PSU redundancy status successfully written to D-Bus. */
++    std::optional<bool> lastRedundancyStatus;
++
++    /** @brief True if a redundancy status write failure has been logged. */
++    bool redundancyErrLogged = false;
++
+     /** @brief Used as part of subscribing to power on state changes*/
+     std::string powerService;
+ 

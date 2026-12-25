@@ -1,0 +1,256 @@
+From ea939ed13a99ede560c955663a7321736f426f5e Mon Sep 17 00:00:00 2001
+From: Vasanthakumar K <vasanthakumark@ami.com>
+Date: Thu, 24 Sep 2026 10:55:08 +0530
+Subject: [PATCH] nuvoton: fix build errors when Dynamic Debug and TRACE are
+ enabled; perf: adapt core.c/ring_buffer.c to reduced perf_output_handle
+
+0002-Nuvoton-include.patch removes the flags/skip_read bitfield union
+from struct perf_output_handle and drops the `event` parameter from
+perf_sample_save_raw_data(). Update the remaining call sites in
+kernel/events/core.c and kernel/events/ring_buffer.c that still
+reference them.
+
+Signed-off-by: Vasanthakumar K <vasanthakumark@ami.com>
+Upstream-Status: Inappropriate [AMI specific change]
+---
+ include/linux/trace.h           |  8 ++++----
+ include/linux/trace_events.h    | 22 ++++++++++++++++++++--
+ include/linux/trace_recursion.h |  9 +++++++++
+ include/linux/trace_seq.h       | 10 ++++++----
+ kernel/events/core.c            | 11 ++++-------
+ kernel/events/ring_buffer.c     |  1 -
+ 6 files changed, 39 insertions(+), 15 deletions(-)
+
+diff --git a/include/linux/trace.h b/include/linux/trace.h
+index 2a70a447184c..7eaad857dee0 100644
+--- a/include/linux/trace.h
++++ b/include/linux/trace.h
+@@ -51,7 +51,7 @@ int trace_array_printk(struct trace_array *tr, unsigned long ip,
+ 		       const char *fmt, ...);
+ int trace_array_init_printk(struct trace_array *tr);
+ void trace_array_put(struct trace_array *tr);
+-struct trace_array *trace_array_get_by_name(const char *name);
++struct trace_array *trace_array_get_by_name(const char *name, const char *systems);
+ int trace_array_destroy(struct trace_array *tr);
+ 
+ /* For osnoise tracer */
+@@ -72,8 +72,8 @@ static inline int unregister_ftrace_export(struct trace_export *export)
+ static inline void trace_printk_init_buffers(void)
+ {
+ }
+-static inline int trace_array_printk(struct trace_array *tr, unsigned long ip,
+-				     const char *fmt, ...)
++static inline __printf(3, 4)
++int trace_array_printk(struct trace_array *tr, unsigned long ip, const char *fmt, ...)
+ {
+ 	return 0;
+ }
+@@ -84,7 +84,7 @@ static inline int trace_array_init_printk(struct trace_array *tr)
+ static inline void trace_array_put(struct trace_array *tr)
+ {
+ }
+-static inline struct trace_array *trace_array_get_by_name(const char *name)
++static inline struct trace_array *trace_array_get_by_name(const char *name, const char *systems)
+ {
+ 	return NULL;
+ }
+diff --git a/include/linux/trace_events.h b/include/linux/trace_events.h
+index 9d799777c333..fe95d13c5e4d 100644
+--- a/include/linux/trace_events.h
++++ b/include/linux/trace_events.h
+@@ -279,7 +279,8 @@ struct trace_event_fields {
+ 			const char *name;
+ 			const int  size;
+ 			const int  align;
+-			const int  is_signed;
++			const unsigned int is_signed:1;
++			unsigned int needs_test:1;
+ 			const int  filter_type;
+ 			const int  len;
+ 		};
+@@ -331,6 +332,7 @@ enum {
+ 	TRACE_EVENT_FL_EPROBE_BIT,
+ 	TRACE_EVENT_FL_FPROBE_BIT,
+ 	TRACE_EVENT_FL_CUSTOM_BIT,
++	TRACE_EVENT_FL_TEST_STR_BIT,
+ };
+ 
+ /*
+@@ -348,6 +350,7 @@ enum {
+  *  CUSTOM        - Event is a custom event (to be attached to an exsiting tracepoint)
+  *                   This is set when the custom event has not been attached
+  *                   to a tracepoint yet, then it is cleared when it is.
++ *  TEST_STR      - The event has a "%s" that points to a string outside the event
+  */
+ enum {
+ 	TRACE_EVENT_FL_FILTERED		= (1 << TRACE_EVENT_FL_FILTERED_BIT),
+@@ -361,6 +364,7 @@ enum {
+ 	TRACE_EVENT_FL_EPROBE		= (1 << TRACE_EVENT_FL_EPROBE_BIT),
+ 	TRACE_EVENT_FL_FPROBE		= (1 << TRACE_EVENT_FL_FPROBE_BIT),
+ 	TRACE_EVENT_FL_CUSTOM		= (1 << TRACE_EVENT_FL_CUSTOM_BIT),
++	TRACE_EVENT_FL_TEST_STR		= (1 << TRACE_EVENT_FL_TEST_STR_BIT),
+ };
+ 
+ #define TRACE_EVENT_FL_UKPROBE (TRACE_EVENT_FL_KPROBE | TRACE_EVENT_FL_UPROBE)
+@@ -369,7 +373,7 @@ struct trace_event_call {
+ 	struct list_head	list;
+ 	struct trace_event_class *class;
+ 	union {
+-		char			*name;
++		const char		*name;
+ 		/* Set TRACE_EVENT_FL_TRACEPOINT flag when using "tp" */
+ 		struct tracepoint	*tp;
+ 	};
+@@ -679,6 +683,20 @@ struct trace_event_file {
+ 	atomic_t		tm_ref;	/* trigger-mode reference counter */
+ };
+ 
++#ifdef CONFIG_HIST_TRIGGERS
++extern struct irq_work hist_poll_work;
++extern wait_queue_head_t hist_poll_wq;
++
++static inline void hist_poll_wakeup(void)
++{
++	if (wq_has_sleeper(&hist_poll_wq))
++		irq_work_queue(&hist_poll_work);
++}
++
++#define hist_poll_wait(file, wait)	\
++	poll_wait(file, &hist_poll_wq, wait)
++#endif
++
+ #define __TRACE_EVENT_FLAGS(name, value)				\
+ 	static int __init trace_init_flags_##name(void)			\
+ 	{								\
+diff --git a/include/linux/trace_recursion.h b/include/linux/trace_recursion.h
+index d48cd92d2364..67e6a9923d56 100644
+--- a/include/linux/trace_recursion.h
++++ b/include/linux/trace_recursion.h
+@@ -34,6 +34,13 @@ enum {
+ 	TRACE_INTERNAL_SIRQ_BIT,
+ 	TRACE_INTERNAL_TRANSITION_BIT,
+ 
++	/* Internal event use recursion bits */
++	TRACE_INTERNAL_EVENT_BIT,
++	TRACE_INTERNAL_EVENT_NMI_BIT,
++	TRACE_INTERNAL_EVENT_IRQ_BIT,
++	TRACE_INTERNAL_EVENT_SIRQ_BIT,
++	TRACE_INTERNAL_EVENT_TRANSITION_BIT,
++
+ 	TRACE_BRANCH_BIT,
+ /*
+  * Abuse of the trace_recursion.
+@@ -97,6 +104,8 @@ enum {
+ 
+ #define TRACE_LIST_START	TRACE_INTERNAL_BIT
+ 
++#define TRACE_EVENT_START	TRACE_INTERNAL_EVENT_BIT
++
+ #define TRACE_CONTEXT_MASK	((1 << (TRACE_LIST_START + TRACE_CONTEXT_BITS)) - 1)
+ 
+ /*
+diff --git a/include/linux/trace_seq.h b/include/linux/trace_seq.h
+index 6be92bf559fe..62147eecf931 100644
+--- a/include/linux/trace_seq.h
++++ b/include/linux/trace_seq.h
+@@ -14,6 +14,7 @@
+ struct trace_seq {
+ 	char			buffer[PAGE_SIZE];
+ 	struct seq_buf		seq;
++	size_t			readpos;
+ 	int			full;
+ };
+ 
+@@ -22,6 +23,7 @@ trace_seq_init(struct trace_seq *s)
+ {
+ 	seq_buf_init(&s->seq, s->buffer, PAGE_SIZE);
+ 	s->full = 0;
++	s->readpos = 0;
+ }
+ 
+ /**
+@@ -77,8 +79,8 @@ extern __printf(2, 3)
+ void trace_seq_printf(struct trace_seq *s, const char *fmt, ...);
+ extern __printf(2, 0)
+ void trace_seq_vprintf(struct trace_seq *s, const char *fmt, va_list args);
+-extern void
+-trace_seq_bprintf(struct trace_seq *s, const char *fmt, const u32 *binary);
++extern __printf(2, 0)
++void trace_seq_bprintf(struct trace_seq *s, const char *fmt, const u32 *binary);
+ extern int trace_print_seq(struct seq_file *m, struct trace_seq *s);
+ extern int trace_seq_to_user(struct trace_seq *s, char __user *ubuf,
+ 			     int cnt);
+@@ -102,8 +104,8 @@ static inline __printf(2, 3)
+ void trace_seq_printf(struct trace_seq *s, const char *fmt, ...)
+ {
+ }
+-static inline void
+-trace_seq_bprintf(struct trace_seq *s, const char *fmt, const u32 *binary)
++static inline __printf(2, 0)
++void trace_seq_bprintf(struct trace_seq *s, const char *fmt, const u32 *binary)
+ {
+ }
+ 
+diff --git a/kernel/events/core.c b/kernel/events/core.c
+--- a/kernel/events/core.c
++++ b/kernel/events/core.c
+@@ -7345,7 +7345,7 @@ static void perf_output_read_group(struct perf_output_handle *handle,
+ 	if (read_format & PERF_FORMAT_TOTAL_TIME_RUNNING)
+ 		values[n++] = running;
+ 
+-	if ((leader != event) && !handle->skip_read)
++	if (leader != event)
+ 		perf_pmu_read(leader);
+ 
+ 	values[n++] = perf_event_count(leader);
+@@ -7359,7 +7359,7 @@ static void perf_output_read_group(struct perf_output_handle *handle,
+ 	for_each_sibling_event(sub, leader) {
+ 		n = 0;
+ 
+-		if ((sub != event) && !handle->skip_read)
++		if (sub != event)
+ 			perf_pmu_read(sub);
+ 
+ 		values[n++] = perf_event_count(sub);
+@@ -7415,10 +7415,7 @@ void perf_output_sample(struct perf_output_handle *handle,
+ {
+ 	u64 sample_type = data->type;
+ 
+-	if (data->sample_flags & PERF_SAMPLE_READ)
+-		handle->skip_read = 1;
+-
+ 	perf_output_put(handle, *header);
+ 
+ 	if (sample_type & PERF_SAMPLE_IDENTIFIER)
+ 		perf_output_put(handle, data->id);
+@@ -10286,7 +10283,7 @@ static void __perf_tp_event_target_task(u64 count, void *record,
+ 		return;
+ 	if (perf_tp_event_match(event, raw, regs)) {
+ 		perf_sample_data_init(data, 0, 0);
+-		perf_sample_save_raw_data(data, event, raw);
++		perf_sample_save_raw_data(data, raw);
+ 		perf_swevent_event(event, count, data, regs);
+ 	}
+ }
+@@ -10341,7 +10338,7 @@ void perf_tp_event(u16 event_type, u64 count, void *record, int entry_size,
+ 			 * because data->sample_flags is set.
+ 			 */
+ 			perf_sample_data_init(&data, 0, 0);
+-			perf_sample_save_raw_data(&data, event, &raw);
++			perf_sample_save_raw_data(&data, &raw);
+ 			perf_swevent_event(event, count, &data, regs);
+ 		}
+ 	}
+diff --git a/kernel/events/ring_buffer.c b/kernel/events/ring_buffer.c
+--- a/kernel/events/ring_buffer.c
++++ b/kernel/events/ring_buffer.c
+@@ -181,7 +181,6 @@ __perf_output_begin(struct perf_output_handle *handle,
+ 
+ 	handle->rb    = rb;
+ 	handle->event = event;
+-	handle->flags = 0;
+ 
+ 	have_lost = local_read(&rb->lost);
+ 	if (unlikely(have_lost)) {
+-- 
+2.34.1

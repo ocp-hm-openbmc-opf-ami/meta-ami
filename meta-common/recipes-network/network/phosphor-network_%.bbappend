@@ -11,6 +11,8 @@ SRC_URI:append = " \
              file://https-dns-proxy.sh \
              "
 
+FILES:${PN} += "${libdir}/net_config.sh "
+FILES:${PN} += "${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-network-default-bonding-support', ' ${systemd_unitdir}/system/xyz.openbmc_project.DefaultBond.service ', '', d)}"
 
 do_install:append() {
     install -d ${D}${bindir}
@@ -60,16 +62,21 @@ EXTRA_OEMESON:append = " -Denable-avahi-support=false"
 
 EXTRA_OEMESON:append = " -Denable-doh-support=false"
 
+EXTRA_OEMESON:append = " -Dnetwork-delayed-reload-timeout=5"
+
+SYSTEMD_SERVICE:${PN} += "xyz.openbmc_project.GARPControl.service "
+SYSTEMD_SERVICE:${PN} += "${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-network-default-bonding-support', ' xyz.openbmc_project.DefaultBond.service ','', d)}"
 SYSTEMD_SERVICE:${PN} += "xyz.openbmc_project.GARPControl.service"
 
-
+EXTRA_OEMESON:append = " ${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-rtp', '-Dami-rep=enabled', '-Dami-rep=disabled', d)}"
 EXTRA_OEMESON:append = "${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-network-advanced-route-support', ' -Denable-advanced-route=true','', d)}"
 EXTRA_OEMESON:append = "${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-network-system-firewall-support', ' -Denable-system-firewall=true','', d)}"
 EXTRA_OEMESON:append = "${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-network-disable-ping-support', ' -Ddisable-ping-support=true',' -Ddisable-ping-support=false', d)}"
 EXTRA_OEMESON:append = "${@bb.utils.contains('ENABLE_BONDING', 'network-bond', ' -Denable-bond-feature=true','', d)}"
+EXTRA_OEMESON:append = "${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-network-default-bonding-support', ' -Ddefault-bond-active-slave=eth0','', d)}"
 EXTRA_OEMESON:append = "${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-network-doh-support', ' -Denable-doh-support=true','', d)}"
 EXTRA_OEMESON:append = "${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-network-avahi-support', ' -Denable-avahi-support=true','', d)}"
-EXTRA_OEMESON:append = "${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-network-nsupdate-support', ' -Denable-nsupdate-feature=true','', d)}"
+EXTRA_OEMESON:append = "${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-network-nsupdate-support', ' -Denable-nsupdate-feature=true -Ddefault-nsupdate-protocol=auto ','', d)}"
 EXTRA_OEMESON:append = "${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-network-nsupdate-support', bb.utils.contains('IMAGE_FEATURES', 'onetree-network-tsig-support', ' -Denable-tsig-feature=true', '', d), '', d)}"
 EXTRA_OEMESON:append = "${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-network-persist-mac-support', ' -Dpersist-mac=true','', d)}"
 EXTRA_OEMESON:append = "${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-network-phy-configuration-support', ' -Denable-phy-configuration=true','', d)}"

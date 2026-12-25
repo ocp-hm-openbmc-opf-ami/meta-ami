@@ -12,6 +12,7 @@ SRC_URI:append = " \
     file://cxltype3.json \
     file://cxlsystem.json \
     file://artesyn_psu.json \
+    file://bmc-section-module.json \
     "
 
 PACKAGECONFIG ??= "ipmi-fru"
@@ -30,6 +31,10 @@ do_install:append(){
      install -m 0444 ${UNPACKDIR}/cxlsystem.json ${D}/usr/share/entity-manager/configurations
      install -m 0644 ${UNPACKDIR}/artesyn_psu.json \
             ${D}${datadir}/entity-manager/configurations/artesyn_psu.json
+     if ${@bb.utils.contains('EXTRA_IMAGE_FEATURES', 'onetree-bmc-section-flash', 'true', 'false', d)}; then
+        install -m 0644 ${UNPACKDIR}/bmc-section-module.json \
+            ${D}/usr/share/entity-manager/configurations
+     fi
 }
 
 

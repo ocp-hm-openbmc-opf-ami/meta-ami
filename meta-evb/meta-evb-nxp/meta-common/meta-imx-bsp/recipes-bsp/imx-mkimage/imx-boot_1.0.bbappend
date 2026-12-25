@@ -20,6 +20,8 @@ M4_DEFAULT_IMAGE:mx93-nxp-bsp = ""
 M4_DEFAULT_IMAGE:mx943-nxp-bsp = ""
 M4_DEFAULT_IMAGE:mx95-nxp-bsp = "${M4_DEFAULT_IMAGE_MX95}"
 
+UUU_BOOTLOADER:mx9-generic-bsp = "imx-boot"
+
 do_compile[depends] += "${IMX_M4_DEMOS}"
 
 do_compile:prepend() {
@@ -77,24 +79,38 @@ do_deploy:append() {
     esac
 }
 
-do_install:append() {
-    install -d ${WORKDIR}/deploy-imx-boot
-    FLASH=$(find ${S} -maxdepth 3 -name flash.bin | head -n 1)
+imxboot_primary_artifact() {
+    for type in ${UBOOT_CONFIG}; do
+        UBOOT_CONFIG_EXTRA="$type"
+        BOOT_CONFIG_MACHINE_EXTRA="imx-boot${BOOT_VARIANT}-${MACHINE}-${UBOOT_CONFIG_EXTRA}.bin"
 
-    [ -z "$FLASH" ] && bbfatal "flash.bin not found for ${SOC_FAMILY}"
-    install -m 0644 "$FLASH" ${WORKDIR}/deploy-imx-boot/flash.bin
+        for target in ${IMXBOOT_TARGETS}; do
+            artifact="${S}/${BOOT_CONFIG_MACHINE_EXTRA}-${target}"
+            if [ -e "$artifact" ]; then
+                echo "$artifact"
+                return 0
+            fi
+        done
+    done
 
-    install -d ${BOOT_STAGING}
-    install -m 0644 ${WORKDIR}/deploy-imx-boot/flash.bin ${BOOT_STAGING}/flash.bin
+    return 1
 }
 
-do_deploy:prepend() {
-    install -d ${WORKDIR}/deploy-imx-boot
-    FLASH=$(find ${S} -maxdepth 3 -name flash.bin | head -n 1)
+do_install:append() {
+    FLASH_ARTIFACT="$(imxboot_primary_artifact)"
 
-    [ -z "$FLASH" ] && bbfatal "flash.bin not found for ${SOC_FAMILY}"
-    install -m 0644 "$FLASH" ${WORKDIR}/deploy-imx-boot/flash.bin
+    [ -z "$FLASH_ARTIFACT" ] && bbfatal "No generated imx-boot artifact found for ${MACHINE}"
+
+    install -d ${BOOT_STAGING}
+    install -m 0644 "$FLASH_ARTIFACT" ${BOOT_STAGING}/flash.bin
+}
+
+do_deploy:append() {
+    FLASH_ARTIFACT="$(imxboot_primary_artifact)"
+
+    [ -z "$FLASH_ARTIFACT" ] && bbfatal "No generated imx-boot artifact found for ${MACHINE}"
 
     install -d ${DEPLOYDIR}
-    install -m 0644 ${WORKDIR}/deploy-imx-boot/flash.bin ${DEPLOYDIR}/imx-boot-${MACHINE}.bin
+    install -m 0644 "$FLASH_ARTIFACT" ${DEPLOYDIR}/flash.bin
+    install -m 0644 "$FLASH_ARTIFACT" ${DEPLOYDIR}/imx-boot-${MACHINE}.bin
 }

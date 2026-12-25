@@ -1,0 +1,49 @@
+From: OpenBMC AST2600 development <ast2600@localhost>
+Subject: [PATCH] tools: verify all required-image SPL FIT signatures
+
+The host kernel loader does not load U-Boot firmware/loadables. With a
+required image key, verify every image so an invalid U-Boot signature
+cannot be reported as valid merely because its FDT signature passes.
+Keep the existing kernel configuration-signature path for conf-only keys.
+Reject an empty image list and invalid configuration offsets.
+
+Upstream-Status: Inappropriate [AST2600 SPL FIT signing integration]
+
+diff --git a/tools/image-host.c b/tools/image-host.c
+--- a/tools/image-host.c
++++ b/tools/image-host.c
+@@ -1384,10 +1384,11 @@
+ 		   const char *fit_uname_config)
+ {
+ 	int cfg_noffset;
++	int key_node, sig_node;
+ 	int ret;
+ 
+ 	cfg_noffset = fit_conf_get_node(fit, fit_uname_config);
+-	if (!cfg_noffset)
++	if (cfg_noffset <= 0)
+ 		return -1;
+ 
+ 	printf("Verifying Hash Integrity for node '%s'... ",
+@@ -1396,6 +1397,21 @@
+ 	if (ret)
+ 		return ret;
+ 	printf("Verified OK, loading images\n");
++
++	/* SPL FITs use firmware/loadables, which the kernel loader skips. */
++	sig_node = fdt_subnode_offset(key, 0, FIT_SIG_NODENAME);
++	fdt_for_each_subnode(key_node, key, sig_node) {
++		const char *required = fdt_getprop(key, key_node,
++						 FIT_KEY_REQUIRED, NULL);
++
++		if (required && !strcmp(required, "image")) {
++			int images = fdt_path_offset(fit, FIT_IMAGES_PATH);
++
++			if (images < 0 || fdt_first_subnode(fit, images) < 0)
++				return -EINVAL;
++			return fit_all_image_verify(fit) ? 0 : -EPERM;
++		}
++	}
+ 	ret = bootm_host_load_images(fit, cfg_noffset);
+ 
+ 	return ret;

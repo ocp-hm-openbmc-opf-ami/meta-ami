@@ -5,6 +5,7 @@ PV = "0.1"
 LICENSE = "CLOSED"
 
 SRC_URI = "file://bmc-boot-check.sh \
+           file://amd-bmc-boot-check.sh \
            "
 
 SRC_URI_NON_PFR_HW_FAILSAFE_BOOT:append = " file://bmc-alternateboot-check.sh \
@@ -18,11 +19,14 @@ inherit obmc-phosphor-systemd
 
 DEPENDS = "systemd"
 RDEPENDS:${PN} = "bash"
+BMC_BOOT_CHECK_SCRIPT = "${@bb.utils.contains('BBFILE_COLLECTIONS', \
+    'amd-venice', 'amd-bmc-boot-check.sh', 'bmc-boot-check.sh', d)}"
 
 SYSTEMD_PACKAGES = "${PN}"
 do_install() {
     install -d ${D}/${bindir}
-    install -m 0755 ${UNPACKDIR}/bmc-boot-check.sh ${D}/${bindir}/
+    install -m 0755 ${UNPACKDIR}/${BMC_BOOT_CHECK_SCRIPT} \
+        ${D}/${bindir}/bmc-boot-check.sh
 }
 
 do_install:append() {

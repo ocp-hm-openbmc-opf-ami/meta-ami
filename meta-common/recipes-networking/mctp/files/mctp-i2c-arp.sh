@@ -2,11 +2,33 @@
 # MCTP I2C ARP Library
 # Can be sourced or executed directly
 
+# State is kept in a root-only directory under /run (tmpfs, not world-writable)
+# instead of /tmp, so unprivileged users cannot plant or tamper with it.
+MCTP_ARP_STATE_DIR="/run/mctp-i2c-arp"
+
+# Create/verify the state directory: must be a real directory (not a symlink),
+# owned by the current user (root) and not accessible by others.
+ensure_arp_state_dir() {
+    if [[ -L "$MCTP_ARP_STATE_DIR" ]]; then
+        echo "Error: $MCTP_ARP_STATE_DIR is a symlink, refusing to use it" >&2
+        return 1
+    fi
+    if [[ ! -d "$MCTP_ARP_STATE_DIR" ]]; then
+        ( umask 077 && mkdir -p "$MCTP_ARP_STATE_DIR" ) || return 1
+    fi
+    if [[ ! -O "$MCTP_ARP_STATE_DIR" ]]; then
+        echo "Error: $MCTP_ARP_STATE_DIR is not owned by $(id -un), refusing to use it" >&2
+        return 1
+    fi
+    chmod 0700 "$MCTP_ARP_STATE_DIR" || return 1
+    return 0
+}
+
 # Function to check if a bus has been processed by ARP
 is_bus_arp_processed() {
     local check_bus=$1
-    local arp_bus_file="/tmp/mctp-i2c-arp-bus"
-    
+    local arp_bus_file="$MCTP_ARP_STATE_DIR/mctp-i2c-arp-bus"
+
     # If file doesn't exist, no buses have been processed
     if [[ ! -f "$arp_bus_file" ]]; then
         return 1  # Bus not processed
@@ -23,8 +45,8 @@ is_bus_arp_processed() {
 # Function to mark a bus as ARP processed
 mark_bus_arp_processed() {
     local bus_num=$1
-    local arp_bus_file="/tmp/mctp-i2c-arp-bus"
-    
+    local arp_bus_file="$MCTP_ARP_STATE_DIR/mctp-i2c-arp-bus"
+
     # Append bus number to file (one per line)
     echo "$bus_num" >> "$arp_bus_file"
 }
@@ -36,9 +58,11 @@ MCTP_I2C_NET="${MCTP_I2C_NET:=1}"
 # Read settings from mctp_ext_options.json if available
 local MCTP_EXT_CONF="${MCTP_EXT_CONF:-/usr/share/mctp/mctp_ext_options.json}"
 if [ -f "$MCTP_EXT_CONF" ]; then
-	eval "$(python3 -c "
-import json
-with open('$MCTP_EXT_CONF') as f:
+	# Pass the path as an argument (no code interpolation) and do not eval output
+	local CONF_NET
+	CONF_NET=$(python3 - "$MCTP_EXT_CONF" <<'PYEOF' 2>/dev/null
+import json, sys
+with open(sys.argv[1]) as f:
     data = json.load(f)
 for item in data:
     for exp in item.get('Exposes', []):
@@ -46,15 +70,27 @@ for item in data:
             continue
         net = exp.get('Net', '')
         if net:
-            print(f'MCTP_I2C_NET={net}')
-" 2>/dev/null)"
+            print(net)
+PYEOF
+)
+	CONF_NET=$(printf '%s\n' "$CONF_NET" | tail -n 1)
+	if [[ "$CONF_NET" =~ ^[0-9]+$ ]]; then
+		MCTP_I2C_NET="$CONF_NET"
+	fi
 fi
+
+if [[ ! "$MCTP_I2C_NET" =~ ^[0-9]+$ ]]; then
+    echo "Error: invalid MCTP_I2C_NET value" >&2
+    return 1
+fi
+
+ensure_arp_state_dir || return 1
 
 # --- Configuration ---
 local SERVICE="au.com.codeconstruct.MCTP1"
 local BASE_PATH="/au/com/codeconstruct/mctp1"
 local DEFAULT_ADDR="0x61"
-local ADDR_STORAGE="/tmp/mctp_next_addr"
+local ADDR_STORAGE="$MCTP_ARP_STATE_DIR/mctp_next_addr"
 local START_ADDR=19
 local MIN_BUS_NUM=16
 local DEV
@@ -91,7 +127,11 @@ fi
 
 echo "$I2C_BUSES" | while read -r DEV; do
   BUS_NUM=$(echo "$DEV" | sed 's/mctpi2c//')
-  
+  if [[ ! "$BUS_NUM" =~ ^[0-9]+$ ]]; then
+    echo "  [SKIP] Invalid interface name: $DEV"
+    continue
+  fi
+
   echo "  [Checking] Bus $BUS_NUM..."
   
   # Check if this bus has already been processed by ARP
@@ -110,10 +150,22 @@ echo "$I2C_BUSES" | while read -r DEV; do
   echo "  [FOUND] Device at $DEFAULT_ADDR on bus $BUS_NUM, starting ARP..."
   if true; then
     [ ! -f "$ADDR_STORAGE" ] && echo "$START_ADDR" > "$ADDR_STORAGE"
-    CURRENT_DEC=$(cat "$ADDR_STORAGE")
-    
+    CURRENT_DEC=$(head -n 1 "$ADDR_STORAGE" 2>/dev/null)
+
+    # Validate stored value strictly before any arithmetic use:
+    # decimal digits only, within the 7-bit address range.
+    if [[ ! "$CURRENT_DEC" =~ ^[0-9]{1,3}$ ]] || (( 10#$CURRENT_DEC > 127 )); then
+      echo "  [WARN] Invalid stored address, resetting to $START_ADDR"
+      CURRENT_DEC=$START_ADDR
+    fi
+    CURRENT_DEC=$(( 10#$CURRENT_DEC ))
+
     # 1. Find next safe target 7-bit address
     while true; do
+      if (( CURRENT_DEC > 127 )); then
+        echo "  [ERROR] No free 7-bit address available"
+        break
+      fi
       NEW_ADDR_HEX=$(printf "%02x" "$CURRENT_DEC")
       if is_forbidden "$NEW_ADDR_HEX"; then
         CURRENT_DEC=$((CURRENT_DEC + 1))
@@ -121,6 +173,9 @@ echo "$I2C_BUSES" | while read -r DEV; do
         break
       fi
     done
+    if (( CURRENT_DEC > 127 )); then
+      continue
+    fi
 
     # 2. Send prepare commands
     if ! i2cset -y "$BUS_NUM" "$DEFAULT_ADDR" 0x01 cp 2>/dev/null; then
@@ -151,11 +206,6 @@ echo "$I2C_BUSES" | while read -r DEV; do
     echo "  [BUS $BUS_NUM] UDID: $UDID_ORIGINAL" 
     
     # 3. Prepare Shifted Target Address for Write
-    VAL_NEW=$(( 0x$NEW_ADDR_HEX ))
-    WRITE_ADDR_VAL=$(( VAL_NEW << 1 | 1 ))
-    WRITE_ADDR_HEX=$(printf "0x%02x" "$WRITE_ADDR_VAL")
-
-    # 4. Prepare Shifted Target Address for Write
     VAL_NEW=$(( 0x$NEW_ADDR_HEX ))
     WRITE_ADDR_VAL=$(( VAL_NEW << 1 | 1 ))
     WRITE_ADDR_HEX=$(printf "0x%02x" "$WRITE_ADDR_VAL")

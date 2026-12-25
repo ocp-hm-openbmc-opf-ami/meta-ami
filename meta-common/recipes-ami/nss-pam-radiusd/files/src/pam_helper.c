@@ -98,7 +98,7 @@ nss_status_t _nss_radius_getpwnam_r(char *name, struct passwd *pwd,
   nss_res.checksum = 0;
   ret = get_pam_userinfo(&nss_res, NSS_RADIUS_Q, radius_handle, WAIT_1000_MS);
   calculated_checksum = calculate_checksum(&nss_res);
-  if (calculated_checksum != nss_res.checksum)
+  if (ret != 0 || calculated_checksum != nss_res.checksum)
   {
 	  fprintf(stderr, " ***failed in get_pam_userinfo . Checksum mismatch! Expected %d, got %d\n",calculated_checksum, nss_res.checksum);
 	  result = NSS_STATUS_UNAVAIL;
@@ -128,6 +128,9 @@ nss_status_t _nss_radius_getpwnam_r(char *name, struct passwd *pwd,
       /* There is no way to check validity of username without passowrd in
        * RADIUS*/
       PAMH_OPEN_Q(NSS_RADIUS_Q, radius_handle);
+      nss_req.action = ADD_PAM_USER;
+      nss_req.checksum = 0;
+      nss_req.checksum = calculate_checksum(&nss_req);
       ret = post_pam_userinfo(&nss_req, PAM_HELPER_Q);
       if (ret < 0) {
         syslog(LOG_WARNING, " %s : error openig queue %s \n", __FILE__,
@@ -139,11 +142,15 @@ nss_status_t _nss_radius_getpwnam_r(char *name, struct passwd *pwd,
       ret =
           get_pam_userinfo(&nss_res, NSS_RADIUS_Q, radius_handle, WAIT_1000_MS);
       pipe_close(radius_handle);
-      if (nss_res.action != PAM_RESPONSE &&
-          nss_res.ret != PAM_USER_RETRIEVED_SUCCESSFULLY) {
-        printf("PAM User: %s : not found\n", nss_req.usr.name);
-        result = NSS_STATUS_UNAVAIL;
-        return result;
+      /* The ADD reply carries the full entry incl. the daemon-assigned uid */
+      if (ret != 0 || nss_res.action != PAM_RESPONSE ||
+          nss_res.ret != PAM_USER_ADDED_SUCCESSFULLY ||
+          calculate_checksum(&nss_res) != nss_res.checksum ||
+          strncmp(nss_res.usr.name, nss_req.usr.name,
+                  sizeof(nss_req.usr.name)) != 0) {
+        syslog(LOG_WARNING, "PAM-RADIUS: adding user %s failed\n",
+               nss_req.usr.name);
+        return NSS_STATUS_UNAVAIL;
       }
     } else {
       syslog(LOG_WARNING, "PAM user return code not valid: %d\n", nss_res.ret);
@@ -155,10 +162,35 @@ nss_status_t _nss_radius_getpwnam_r(char *name, struct passwd *pwd,
     result = NSS_STATUS_UNAVAIL;
     return result;
   }
+  /* The reply queue is shared, so make sure this reply is for our user */
+  if (strncmp(nss_res.usr.name, nss_req.usr.name, sizeof(nss_req.usr.name)) !=
+      0) {
+    syslog(LOG_WARNING, "PAM-RADIUS: reply does not match user %s\n",
+           nss_req.usr.name);
+    return NSS_STATUS_UNAVAIL;
+  }
+  /* Never hand out a uid outside the RADIUS range (e.g. uid 0) */
+  if (nss_res.usr.uid < RADIUS_FIRST_UID || nss_res.usr.uid > RADIUS_LAST_UID) {
+    syslog(LOG_WARNING, "PAM-RADIUS: invalid uid %u for user %s\n",
+           nss_res.usr.uid, nss_req.usr.name);
+    return NSS_STATUS_UNAVAIL;
+  }
   init_buf = buffer;
-  snprintf(pwd->pw_name, MAX_USER_NAME_LEN, "%s", nss_res.usr.name);
+  ADD_STRTOBUF_REF(pwd->pw_name, nss_res.usr.name, init_buf, buffer, buflen);
+  ADD_STRTOBUF_REF(pwd->pw_passwd, "x", init_buf, buffer, buflen);
+  ADD_STRTOBUF_REF(pwd->pw_gecos, "", init_buf, buffer, buflen);
+  ADD_STRTOBUF_REF(pwd->pw_dir, USER_DIR, init_buf, buffer, buflen);
+  ADD_STRTOBUF_REF(pwd->pw_shell, "/bin/sh", init_buf, buffer, buflen);
   pwd->pw_uid = nss_res.usr.uid;
-  pwd->pw_gid = nss_res.usr.priv;
+  /* phosphor-user-manager GetUserInfo reads the RADIUS privilege from pw_gid.
+   * Only pass valid privilege numbers; anything else (e.g. 0 before PAM
+   * authentication) must never become gid 0. */
+  if (nss_res.usr.priv >= RADIUS_PRIV_MIN &&
+      nss_res.usr.priv <= RADIUS_PRIV_MAX) {
+    pwd->pw_gid = nss_res.usr.priv;
+  } else {
+    pwd->pw_gid = RADIUS_USER_GID;
+  }
 
   *errnop = 0;
   return result;
@@ -195,6 +227,8 @@ enum nss_status _nss_radius_getpwuid_r(uid_t uid, struct passwd *pwd,
     result = NSS_STATUS_UNAVAIL;
     return result;
   }
+  nss_req.checksum = 0;
+  nss_req.checksum = calculate_checksum(&nss_req);
   ret = post_pam_userinfo(&nss_req, PAM_HELPER_Q);
   if (ret < 0) {
     printf("error openig queue %s \n", PAM_HELPER_Q);
@@ -204,6 +238,9 @@ enum nss_status _nss_radius_getpwuid_r(uid_t uid, struct passwd *pwd,
   }
   ret = get_pam_userinfo(&nss_res, NSS_RADIUS_Q, radius_handle, WAIT_1000_MS);
   pipe_close(radius_handle);
+  if (ret != 0 || calculate_checksum(&nss_res) != nss_res.checksum) {
+    return NSS_STATUS_UNAVAIL;
+  }
 
   if (nss_res.action == PAM_RESPONSE) {
     if (nss_res.ret == PAM_USER_RETRIEVED_SUCCESSFULLY) {
@@ -217,18 +254,28 @@ enum nss_status _nss_radius_getpwuid_r(uid_t uid, struct passwd *pwd,
       return result;
     } else {
       printf("PAM user return code not valid: %d\n", nss_res.ret);
-      return result;
+      return NSS_STATUS_UNAVAIL;
     }
   } else {
     printf("Error: Not a PAM Respones\n");
     result = NSS_STATUS_UNAVAIL;
     return result;
   }
+  /* The reply queue is shared, so make sure this reply is for our uid */
+  if (nss_res.usr.uid != uid || uid < RADIUS_FIRST_UID ||
+      uid > RADIUS_LAST_UID) {
+    return NSS_STATUS_UNAVAIL;
+  }
+  nss_res.usr.name[sizeof(nss_res.usr.name) - 1] = '\0';
 
   init_buf = buffer;
   ADD_STRTOBUF_REF(pwd->pw_name, nss_res.usr.name, init_buf, buffer, buflen);
+  ADD_STRTOBUF_REF(pwd->pw_passwd, "x", init_buf, buffer, buflen);
+  ADD_STRTOBUF_REF(pwd->pw_gecos, "", init_buf, buffer, buflen);
+  ADD_STRTOBUF_REF(pwd->pw_dir, USER_DIR, init_buf, buffer, buflen);
+  ADD_STRTOBUF_REF(pwd->pw_shell, "/bin/sh", init_buf, buffer, buflen);
   pwd->pw_uid = nss_res.usr.uid;
-  pwd->pw_gid = 10;
+  pwd->pw_gid = RADIUS_USER_GID;
   *errnop = 0;
   return result;
 }

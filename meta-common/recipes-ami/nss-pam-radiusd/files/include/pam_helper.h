@@ -42,6 +42,11 @@
 #define NSS_RADIUS_Q "/var/NSSRADIUSQ"
 #define WAIT_1000_MS 1000
 #define USER_DIR "/home"
+/* Unprivileged "users" group, used when no valid RADIUS privilege is known */
+#define RADIUS_USER_GID 100
+/* RADIUS privilege numbers: 1=admin, 2=operator, 3=user, 4=noaccess */
+#define RADIUS_PRIV_MIN 1
+#define RADIUS_PRIV_MAX 4
 #define NUM_OF_PAM_USERS 16
 
 /* PAM Table Info */
@@ -84,14 +89,19 @@ typedef struct {
   *perr = pipe_write(handle, buf, size)
 
 /* Adding string to buffer and
- *  * providing the buffer ptr to reference ptr */
+ *  * providing the buffer ptr to reference ptr.
+ *  * Only for NSS functions: needs errnop in scope, returns TRYAGAIN/ERANGE
+ *  * when the caller's buffer is too small so glibc retries larger. */
 #define ADD_STRTOBUF_REF(ref_ptr, str, init_buf, buffer, buflen)               \
-  if ((buffer - init_buf + strlen(str)) >= buflen) {                           \
-    return -1;                                                                 \
-  }                                                                            \
-  snprintf(buffer, buflen, "%s", str);                                         \
-  ref_ptr = buffer;                                                            \
-  buffer = buffer + strlen(buffer) + 1;
+  do {                                                                         \
+    if ((buffer - init_buf + strlen(str)) >= buflen) {                         \
+      *errnop = ERANGE;                                                        \
+      return NSS_STATUS_TRYAGAIN;                                              \
+    }                                                                          \
+    snprintf(buffer, buflen, "%s", str);                                       \
+    ref_ptr = buffer;                                                          \
+    buffer = buffer + strlen(buffer) + 1;                                      \
+  } while (0)
 
 #define QUEUE_NAME 64
 #define PAM_USERNAME 64

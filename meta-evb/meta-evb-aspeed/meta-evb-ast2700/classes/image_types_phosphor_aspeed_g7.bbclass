@@ -11,7 +11,11 @@ UBOOT_SUFFIX:append = ".merged"
 # Install the image-u-boot to deploy folder when building the emmc image.
 do_generate_ext4_tar:append() {
     cd ${S}/ext4
-    install -m 644 image-u-boot ${IMGDEPLOYDIR}/image-u-boot
+    mmc_uboot_image="${MMC_UBOOT_IMAGE}"
+    if [ ! -f "$mmc_uboot_image" ]; then
+        mmc_uboot_image="image-u-boot"
+    fi
+    install -m 644 "$mmc_uboot_image" ${IMGDEPLOYDIR}/image-u-boot
 }
 
 # Merge Caliptra, bootmcu and u-boot image
@@ -78,8 +82,14 @@ do_merge_uboot[depends] += " \
     ${@oe.utils.conditional('USE_UBOOT_IMAGE', '1', '', 'aspeed-image-manifest:do_deploy', d)} \
     "
 
-addtask do_merge_uboot before do_generate_static after do_generate_rwfs_static
-
+# do_validate_flash_binaries (dynamic-flash-layout.bbclass, conditionally
+# added by image_types_phosphor.bbclass) resolves the 'u-boot' partition's
+# binary via a bitbake-variable reference (e.g. u-boot.${UBOOT_SUFFIX}) that
+# this class points at the merged Caliptra+BootMCU+u-boot image do_merge_uboot
+# produces below - must run after do_merge_uboot too, not just before
+# do_generate_static, otherwise the two are unordered siblings and
+# validation can race the merge.
+addtask do_merge_uboot before do_generate_static do_validate_flash_binaries after do_generate_rwfs_static
 do_make_ubi[depends] += "${PN}:do_merge_uboot"
 do_generate_ubi_tar[depends] += "${PN}:do_merge_uboot"
 do_generate_static_tar[depends] += "${PN}:do_merge_uboot"

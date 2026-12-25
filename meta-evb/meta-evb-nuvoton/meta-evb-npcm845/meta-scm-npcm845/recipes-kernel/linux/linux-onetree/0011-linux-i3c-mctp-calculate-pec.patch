@@ -1,0 +1,124 @@
+From e7f8cb7c9a19be18e465f2ee9ac951e4e32d7a1c Mon Sep 17 00:00:00 2001
+From: Stanley Chu <yschu@nuvoton.com>
+Date: Fri, 24 May 2024 09:00:27 +0800
+Subject: [PATCH] linux: i3c: mctp: calculate pec
+
+Upstream-Status: Inappropriate [oe-specific]
+
+
+Signed-off-by: Stanley Chu <yschu@nuvoton.com>
+---
+ drivers/i3c/mctp/i3c-mctp.c       | 39 ++++++++++++++++++++++++++++++-
+ include/linux/i3c/mctp/i3c-mctp.h |  4 ++--
+ 2 files changed, 40 insertions(+), 3 deletions(-)
+
+diff --git a/drivers/i3c/mctp/i3c-mctp.c b/drivers/i3c/mctp/i3c-mctp.c
+index 79bcea5547c9..6aa670abcd18 100644
+--- a/drivers/i3c/mctp/i3c-mctp.c
++++ b/drivers/i3c/mctp/i3c-mctp.c
+@@ -16,6 +16,7 @@
+ #include <linux/workqueue.h>
+ 
+ #include <linux/i3c/device.h>
++#include <linux/i3c/master.h>
+ 
+ #include <linux/i3c/mctp/i3c-mctp.h>
+ 
+@@ -85,6 +86,11 @@ static DEFINE_IDA(i3c_mctp_ida);
+ 
+ static struct kmem_cache *packet_cache;
+ 
++static inline u8 i3cdev_get_dynaddr(struct i3c_device *i3cdev)
++{
++	return i3cdev->desc->info.dyn_addr;
++}
++
+ /**
+  * i3c_mctp_packet_alloc() - allocates i3c_mctp_packet
+  *
+@@ -210,6 +216,8 @@ static struct i3c_mctp_packet *i3c_mctp_read_packet(struct i3c_device *i3c)
+ 	struct i3c_priv_xfer xfers = {
+ 		.rnw = true,
+ 	};
++	u8 *data, pec;
++	u8 addr;
+ 	int ret;
+ 
+ 	rx_packet = i3c_mctp_packet_alloc(GFP_KERNEL);
+@@ -220,7 +228,7 @@ static struct i3c_mctp_packet *i3c_mctp_read_packet(struct i3c_device *i3c)
+ 	xfers.len = rx_packet->size;
+ 	xfers.data.in = &rx_packet->data;
+ 
+-	if (priv->max_read_len < xfers.len + 1) {
++	if (priv->max_read_len < xfers.len) {
+ 		dev_dbg(i3cdev_to_dev(i3c), "Length mismatch. MRL = %d, xfers.len = %d",
+ 			priv->max_read_len, xfers.len);
+ 		i3c_mctp_packet_free(rx_packet);
+@@ -233,6 +241,22 @@ static struct i3c_mctp_packet *i3c_mctp_read_packet(struct i3c_device *i3c)
+ 		return ERR_PTR(ret);
+ 	}
+ 
++	/* check PEC, including address+rw bits */
++	if (xfers.len < I3C_MCTP_HDR_SIZE + 1) {
++		dev_info(i3cdev_to_dev(i3c), "Short mctp packet\n");
++		return ERR_PTR(-EINVAL);
++	}
++	data = (u8 *)&rx_packet->data;
++	addr = (i3cdev_get_dynaddr(i3c) << 1) | 1;
++	pec = i2c_smbus_pec(0, &addr, 1);
++	pec = i2c_smbus_pec(pec, data, xfers.len - 1);
++	if (pec != data[xfers.len - 1]) {
++		dev_info(i3cdev_to_dev(i3c), "got pec 0x%02x, should be 0x%02x\n",
++			 data[xfers.len - 1], pec);
++		return ERR_PTR(-EINVAL);
++	}
++	xfers.len--;
++
+ 	rx_packet->size = xfers.len;
+ 
+ 	return rx_packet;
+@@ -793,6 +817,8 @@ int i3c_mctp_send_packet(struct i3c_device *i3c, struct i3c_mctp_packet *tx_pack
+ 		.len = tx_packet->size,
+ 		.data.out = &tx_packet->data,
+ 	};
++	u8 *data, pec;
++	u8 addr;
+ 
+ 	/*
+ 	 * Check against packet size + PEC byte
+@@ -809,6 +835,17 @@ int i3c_mctp_send_packet(struct i3c_device *i3c, struct i3c_mctp_packet *tx_pack
+ 		protocol_hdr[MCTP_HDR_SRC_EID_OFFSET] = priv->eid;
+ 	spin_unlock(&priv->clients_lock);
+ 
++	/* No space for PEC byte */
++	if (tx_packet->size == sizeof(tx_packet->data))
++		return -EINVAL;
++	/* Add PEC */
++	data = (u8 *)&tx_packet->data;
++	addr = i3cdev_get_dynaddr(priv->i3c) << 1;
++	pec = i2c_smbus_pec(0, &addr, 1);
++	pec = i2c_smbus_pec(pec, data, tx_packet->size);
++	data[tx_packet->size] = pec;
++	xfers.len++;
++
+ 	return i3c_device_do_priv_xfers(i3c, &xfers, 1);
+ }
+ EXPORT_SYMBOL_GPL(i3c_mctp_send_packet);
+diff --git a/include/linux/i3c/mctp/i3c-mctp.h b/include/linux/i3c/mctp/i3c-mctp.h
+index f6d054d1f5b8..fc3ed90610e6 100644
+--- a/include/linux/i3c/mctp/i3c-mctp.h
++++ b/include/linux/i3c/mctp/i3c-mctp.h
+@@ -4,8 +4,8 @@
+ #ifndef I3C_MCTP_H
+ #define I3C_MCTP_H
+ 
+-#define I3C_MCTP_PACKET_SIZE	68
+-#define I3C_MCTP_PAYLOAD_SIZE	64
++#define I3C_MCTP_PACKET_SIZE	69
++#define I3C_MCTP_PAYLOAD_SIZE	65 /* include pec */
+ #define I3C_MCTP_HDR_SIZE	4
+ 
+ /* PECI MCTP Intel VDM definitions */
+-- 
+2.34.1
+

@@ -1,6 +1,11 @@
 project('mctp-i3c-daemon', 'cpp',
   version: '1.0',
-  default_options: ['cpp_std=c++23', 'warning_level=3', 'cpp_args=-Wno-unused-variable'])
+  default_options: ['cpp_std=c++23', 'warning_level=3'])
+
+# Passed as a project argument rather than the cpp_args option, which would
+# replace the toolchain's cpp_args (including -ffile-prefix-map) and leak
+# TMPDIR paths into the binaries.
+add_project_arguments('-Wno-unused-variable', language: 'cpp')
 
 inc = include_directories('include')
 

@@ -1,0 +1,449 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: ShengHsiuHuang <ShengHsiuHuang@ami.com>
+Date: Tue, 5 May 2026 08:32:21 +0800
+Subject: [PATCH] net: mctp: i2c: protect bus channel for the duration of a
+ tx flow
+
+A sibling mux child can switch channels mid-flow, and auto-deselect
+(e.g. i2c-mux-idle-disconnect) can drop the channel before an
+expected async reply arrives, if nothing holds the bus for the
+duration of a multi-packet flow.
+
+Holds I2C_LOCK_SEGMENT and suppresses auto-deselect via
+i2c_mux_deselect_hold()/unhold() for the duration of a flow.
+tx_thread defers other flows' packets while one holds the bus, using
+midev->active_key (set/cleared under midev->lock) to track which key
+owns the lock -- checked without ever taking key->lock, so it can't
+deadlock against mctp_i2c_release_flow(), which the MCTP core calls
+with key->lock already held.
+
+A 1s safety-net timeout force-releases a stuck flow (e.g. a
+manual_alloc key nothing else ever releases): hold_timeout_work and
+tx_thread both operate under midev->lock, and tx_thread invalidates
+the stuck key's dev_flow_state so the eventual real release can't
+double-account it.
+
+Flow releases are signalled via a release_pending flag rather than a
+fake marker skb queued alongside real traffic, so a release can't get
+stuck behind a deferred flow's skb at the head of the queue.
+
+Upstream-Status: Inappropriate [AMI: driver changes]
+
+Signed-off-by: ShengHsiuHuang <ShengHsiuHuang@ami.com>
+---
+ drivers/net/mctp/mctp-i2c.c | 263 +++++++++++++++++++++++++++++++++++++-----
+ 1 file changed, 230 insertions(+), 33 deletions(-)
+
+diff --git a/drivers/net/mctp/mctp-i2c.c b/drivers/net/mctp/mctp-i2c.c
+index 9067804467cb..b5a6b11f4c90 100644
+--- a/drivers/net/mctp/mctp-i2c.c
++++ b/drivers/net/mctp/mctp-i2c.c
+@@ -35,6 +35,10 @@
+ #define MCTP_I2C_MINLEN 8
+ #define MCTP_I2C_COMMANDCODE 0x0f
+ #define MCTP_I2C_TX_WORK_LEN 100
++/* Safety-net: force-release a stuck hold after this long. */
++#define MCTP_I2C_HOLD_TIMEOUT_MS 1000
++/* Poll interval while tx_thread is deferring another flow's traffic. */
++#define MCTP_I2C_TX_DEFER_MS 100
+ /* Sufficient for 64kB at min mtu */
+ #define MCTP_I2C_TX_QUEUE_LEN 1100
+ 
+@@ -71,8 +75,28 @@ struct mctp_i2c_dev {
+ 	struct sk_buff_head tx_queue;
+ 	u8 tx_scratch[MCTP_I2C_BUFSZ];
+ 
+-	/* A fake entry in our tx queue to perform an unlock operation */
+-	struct sk_buff unlock_marker;
++	/* Set (by mctp_i2c_release_flow()) when a flow release is pending;
++	 * tx_thread performs the actual unlock. Checked independently of
++	 * tx_queue, so a flow release is never stuck behind another flow's
++	 * skb at the head of the queue. Protected by "lock".
++	 */
++	bool release_pending;
++
++	/* Safety-net: force-releases a stuck hold */
++	struct delayed_work hold_timeout_work;
++
++	/* Set by hold_timeout_work; tx_thread owns the actual unlock.
++	 * Protected by "lock" below so it can be safely cleared whenever
++	 * the hold ends through the normal release path.
++	 */
++	bool hold_expired;
++
++	/* Key of the flow currently holding i2c_lock_count/the mux hold.
++	 * Set by tx_thread when a flow first takes the lock; cleared on
++	 * every path that drops it. Never dereferenced without first
++	 * taking key->lock. Protected by "lock".
++	 */
++	struct mctp_sk_key *active_key;
+ 
+ 	/* Spinlock protects i2c_lock_count, release_count, allow_rx */
+ 	spinlock_t lock;
+@@ -368,19 +392,42 @@ enum mctp_i2c_flow_state {
+ 	MCTP_I2C_TX_FLOW_EXISTING,
+ };
+ 
++/* Returns the flow key for a tx skb, or NULL if it has none. */
++static struct mctp_sk_key *mctp_i2c_skb_key(struct sk_buff *skb)
++{
++	struct mctp_flow *flow = skb_ext_find(skb, SKB_EXT_MCTP);
++
++	return flow ? flow->key : NULL;
++}
++
++/* True if skb belongs to the flow holding the bus lock. Compares
++ * against midev->active_key (never key->lock) to avoid deadlock.
++ */
++static bool mctp_i2c_skb_is_active(struct mctp_i2c_dev *midev,
++				   struct sk_buff *skb)
++{
++	struct mctp_sk_key *key = mctp_i2c_skb_key(skb);
++	unsigned long flags;
++	bool active;
++
++	if (!key)
++		return false;
++
++	spin_lock_irqsave(&midev->lock, flags);
++	active = key == midev->active_key;
++	spin_unlock_irqrestore(&midev->lock, flags);
++
++	return active;
++}
++
+ static enum mctp_i2c_flow_state
+ mctp_i2c_get_tx_flow_state(struct mctp_i2c_dev *midev, struct sk_buff *skb)
+ {
+ 	enum mctp_i2c_flow_state state;
+ 	struct mctp_sk_key *key;
+-	struct mctp_flow *flow;
+ 	unsigned long flags;
+ 
+-	flow = skb_ext_find(skb, SKB_EXT_MCTP);
+-	if (!flow)
+-		return MCTP_I2C_TX_FLOW_NONE;
+-
+-	key = flow->key;
++	key = mctp_i2c_skb_key(skb);
+ 	if (!key)
+ 		return MCTP_I2C_TX_FLOW_NONE;
+ 
+@@ -412,8 +459,33 @@ mctp_i2c_get_tx_flow_state(struct mctp_i2c_dev *midev, struct sk_buff *skb)
+ /* We're not contending with ourselves here; we only need to exclude other
+  * i2c clients from using the bus. refcounts are simply to prevent
+  * recursive locking.
++ *
++ * I2C_LOCK_SEGMENT stops a sibling mux child from switching the mux
++ * mid-flow; i2c_mux_deselect_hold() suppresses auto-deselect (e.g.
++ * i2c-mux-idle-disconnect) so an async reply isn't lost.
+  */
+-static void mctp_i2c_lock_nest(struct mctp_i2c_dev *midev)
++
++/* Walk the mux chain to the root, since midev->adapter may be nested
++ * behind several mux levels.
++ */
++static void mctp_i2c_mux_chain_hold(struct i2c_adapter *adap)
++{
++	while (i2c_parent_is_i2c_adapter(adap)) {
++		i2c_mux_deselect_hold(adap);
++		adap = i2c_parent_is_i2c_adapter(adap);
++	}
++}
++
++static void mctp_i2c_mux_chain_unhold(struct i2c_adapter *adap)
++{
++	while (i2c_parent_is_i2c_adapter(adap)) {
++		i2c_mux_deselect_unhold(adap);
++		adap = i2c_parent_is_i2c_adapter(adap);
++	}
++}
++
++static void mctp_i2c_lock_nest(struct mctp_i2c_dev *midev,
++			       struct mctp_sk_key *key)
+ {
+ 	unsigned long flags;
+ 	bool lock;
+@@ -421,10 +493,16 @@ static void mctp_i2c_lock_nest(struct mctp_i2c_dev *midev)
+ 	spin_lock_irqsave(&midev->lock, flags);
+ 	lock = midev->i2c_lock_count == 0;
+ 	midev->i2c_lock_count++;
++	if (lock)
++		midev->active_key = key;
+ 	spin_unlock_irqrestore(&midev->lock, flags);
+ 
+-	if (lock)
++	if (lock) {
+ 		i2c_lock_bus(midev->adapter, I2C_LOCK_SEGMENT);
++		mctp_i2c_mux_chain_hold(midev->adapter);
++		schedule_delayed_work(&midev->hold_timeout_work,
++				      msecs_to_jiffies(MCTP_I2C_HOLD_TIMEOUT_MS));
++	}
+ }
+ 
+ static void mctp_i2c_unlock_nest(struct mctp_i2c_dev *midev)
+@@ -436,10 +514,26 @@ static void mctp_i2c_unlock_nest(struct mctp_i2c_dev *midev)
+ 	if (!WARN_ONCE(midev->i2c_lock_count == 0, "lock count underflow!"))
+ 		midev->i2c_lock_count--;
+ 	unlock = midev->i2c_lock_count == 0;
++	/* Clear under the same lock as the count transition, so a
++	 * concurrent hold_timeout_work (which reads i2c_lock_count under
++	 * this same lock) can't leave a stale hold_expired behind for a
++	 * later, unrelated flow.
++	 */
++	if (unlock) {
++		midev->hold_expired = false;
++		midev->active_key = NULL;
++	}
+ 	spin_unlock_irqrestore(&midev->lock, flags);
+ 
+-	if (unlock)
++	if (unlock) {
++		mctp_i2c_mux_chain_unhold(midev->adapter);
+ 		i2c_unlock_bus(midev->adapter, I2C_LOCK_SEGMENT);
++		cancel_delayed_work(&midev->hold_timeout_work);
++		/* tx_thread may be parked waiting for the active flow to
++		 * end; let it re-check the queue.
++		 */
++		wake_up(&midev->tx_wq);
++	}
+ }
+ 
+ /* Unlocks the bus if was previously locked, used for cleanup */
+@@ -451,10 +545,17 @@ static void mctp_i2c_unlock_reset(struct mctp_i2c_dev *midev)
+ 	spin_lock_irqsave(&midev->lock, flags);
+ 	unlock = midev->i2c_lock_count > 0;
+ 	midev->i2c_lock_count = 0;
++	midev->release_count = 0;
++	midev->release_pending = false;
++	midev->hold_expired = false;
++	midev->active_key = NULL;
+ 	spin_unlock_irqrestore(&midev->lock, flags);
+ 
+-	if (unlock)
++	if (unlock) {
++		mctp_i2c_mux_chain_unhold(midev->adapter);
+ 		i2c_unlock_bus(midev->adapter, I2C_LOCK_SEGMENT);
++		cancel_delayed_work(&midev->hold_timeout_work);
++	}
+ }
+ 
+ static void mctp_i2c_invalidate_tx_flow(struct mctp_i2c_dev *midev,
+@@ -534,22 +635,23 @@ static void mctp_i2c_xmit(struct mctp_i2c_dev *midev, struct sk_buff *skb)
+ 	switch (fs) {
+ 	case MCTP_I2C_TX_FLOW_NONE:
+ 		/* no flow: full lock & unlock */
+-		mctp_i2c_lock_nest(midev);
++		mctp_i2c_lock_nest(midev, NULL);
+ 		mctp_i2c_device_select(midev->client, midev);
+ 		rc = __i2c_transfer(midev->adapter, &msg, 1);
+ 		mctp_i2c_unlock_nest(midev);
+ 		break;
+ 
+ 	case MCTP_I2C_TX_FLOW_NEW:
+-		/* new flow: lock, tx, but don't unlock; that will happen
+-		 * on flow release
+-		 */
+-		mctp_i2c_lock_nest(midev);
++		/* new flow: lock, tx, unlock on flow release */
++		mctp_i2c_lock_nest(midev, mctp_i2c_skb_key(skb));
+ 		mctp_i2c_device_select(midev->client, midev);
+ 		fallthrough;
+ 
+ 	case MCTP_I2C_TX_FLOW_EXISTING:
+-		/* existing flow: we already have the lock; just tx */
++		/* existing flow: we already have the lock; just tx.
++		 * Re-assert RX routing in case it drifted between packets.
++		 */
++		mctp_i2c_device_select(midev->client, midev);
+ 		rc = __i2c_transfer(midev->adapter, &msg, 1);
+ 
+ 		/* on tx errors, the flow can no longer be considered valid */
+@@ -586,10 +688,39 @@ static void mctp_i2c_flow_release(struct mctp_i2c_dev *midev)
+ 	midev->i2c_lock_count -= midev->release_count;
+ 	unlock = midev->i2c_lock_count == 0 && midev->release_count > 0;
+ 	midev->release_count = 0;
++	if (unlock) {
++		midev->hold_expired = false;
++		midev->active_key = NULL;
++	}
+ 	spin_unlock_irqrestore(&midev->lock, flags);
+ 
+-	if (unlock)
++	if (unlock) {
++		mctp_i2c_mux_chain_unhold(midev->adapter);
+ 		i2c_unlock_bus(midev->adapter, I2C_LOCK_SEGMENT);
++		cancel_delayed_work(&midev->hold_timeout_work);
++		wake_up(&midev->tx_wq);
++	}
++}
++
++/* Safety-net for a stuck flow. Only tx_thread may unlock the
++ * rt_mutex-backed bus lock, so just flag and wake it.
++ */
++static void mctp_i2c_hold_timeout_work(struct work_struct *work)
++{
++	struct mctp_i2c_dev *midev = container_of(to_delayed_work(work),
++						  struct mctp_i2c_dev,
++						  hold_timeout_work);
++	unsigned long flags;
++	bool expired;
++
++	spin_lock_irqsave(&midev->lock, flags);
++	expired = midev->i2c_lock_count > 0;
++	if (expired)
++		midev->hold_expired = true;
++	spin_unlock_irqrestore(&midev->lock, flags);
++
++	if (expired)
++		wake_up(&midev->tx_wq);
+ }
+ 
+ static int mctp_i2c_header_create(struct sk_buff *skb, struct net_device *dev,
+@@ -632,27 +763,97 @@ static int mctp_i2c_tx_thread(void *data)
+ 	struct mctp_i2c_dev *midev = data;
+ 	struct sk_buff *skb;
+ 	unsigned long flags;
++	bool flow_active;
+ 
+ 	for (;;) {
+ 		if (kthread_should_stop())
+ 			break;
+ 
++		/* We own the lock, so only we may force-release it. Re-check
++		 * i2c_lock_count under the same lock the release paths use,
++		 * since a healthy release may have already happened.
++		 *
++		 * Invalidate the key under key->lock, same as
++		 * mctp_i2c_release_flow(): whichever of the two wins the race
++		 * does the actual release, so we skip unlock_reset() if it
++		 * already won -- otherwise release_count would overflow.
++		 */
++		if (READ_ONCE(midev->hold_expired)) {
++			struct mctp_sk_key *key;
++			bool still_held;
++
++			spin_lock_irqsave(&midev->lock, flags);
++			midev->hold_expired = false;
++			still_held = midev->i2c_lock_count > 0;
++			key = midev->active_key;
++			spin_unlock_irqrestore(&midev->lock, flags);
++
++			if (still_held) {
++				bool do_reset = true;
++
++				if (key) {
++					unsigned long key_flags;
++
++					spin_lock_irqsave(&key->lock, key_flags);
++					do_reset = key->dev_flow_state ==
++						   MCTP_I2C_FLOW_STATE_ACTIVE;
++					if (do_reset)
++						key->dev_flow_state =
++							MCTP_I2C_FLOW_STATE_INVALID;
++					spin_unlock_irqrestore(&key->lock,
++								key_flags);
++				}
++
++				if (do_reset)
++					mctp_i2c_unlock_reset(midev);
++			}
++		}
++
++		/* Handled before touching tx_queue, not gated on queue
++		 * position, so it can't get stuck behind another flow's
++		 * skb (head-of-line blocking) or busy-loop the wait below.
++		 */
++		if (READ_ONCE(midev->release_pending)) {
++			spin_lock_irqsave(&midev->lock, flags);
++			midev->release_pending = false;
++			spin_unlock_irqrestore(&midev->lock, flags);
++			mctp_i2c_flow_release(midev);
++		}
++
++		spin_lock_irqsave(&midev->tx_queue.lock, flags);
++		skb = skb_peek(&midev->tx_queue);
++		spin_unlock_irqrestore(&midev->tx_queue.lock, flags);
++
++		/* Defer other flows' packets while a flow holds the bus;
++		 * let the active flow's own packets through immediately.
++		 */
++		flow_active = skb && READ_ONCE(midev->i2c_lock_count) > 0 &&
++			      !mctp_i2c_skb_is_active(midev, skb);
++		if (flow_active) {
++			wait_event_idle_timeout(midev->tx_wq,
++				READ_ONCE(midev->i2c_lock_count) == 0 ||
++				READ_ONCE(midev->hold_expired) ||
++				READ_ONCE(midev->release_pending) ||
++				kthread_should_stop(),
++				msecs_to_jiffies(MCTP_I2C_TX_DEFER_MS));
++			continue;
++		}
++
+ 		spin_lock_irqsave(&midev->tx_queue.lock, flags);
+ 		skb = __skb_dequeue(&midev->tx_queue);
+ 		if (netif_queue_stopped(midev->ndev))
+ 			netif_wake_queue(midev->ndev);
+ 		spin_unlock_irqrestore(&midev->tx_queue.lock, flags);
+ 
+-		if (skb == &midev->unlock_marker) {
+-			mctp_i2c_flow_release(midev);
+-
+-		} else if (skb) {
++		if (skb) {
+ 			mctp_i2c_xmit(midev, skb);
+ 			kfree_skb(skb);
+ 
+ 		} else {
+ 			wait_event_idle(midev->tx_wq,
+ 					!skb_queue_empty(&midev->tx_queue) ||
++				   READ_ONCE(midev->hold_expired) ||
++				   READ_ONCE(midev->release_pending) ||
+ 				   kthread_should_stop());
+ 		}
+ 	}
+@@ -697,22 +898,15 @@ static void mctp_i2c_release_flow(struct mctp_dev *mdev,
+ 	 */
+ 	if (key->dev_flow_state == MCTP_I2C_FLOW_STATE_ACTIVE) {
+ 		midev->release_count++;
++		midev->release_pending = true;
+ 		queue_release = true;
+ 	}
+ 	key->dev_flow_state = MCTP_I2C_FLOW_STATE_INVALID;
+ 	spin_unlock_irqrestore(&midev->lock, flags);
+ 
+-	if (queue_release) {
+-		/* Ensure we have a release operation queued, through the fake
+-		 * marker skb
+-		 */
+-		spin_lock(&midev->tx_queue.lock);
+-		if (!midev->unlock_marker.next)
+-			__skb_queue_tail(&midev->tx_queue,
+-					 &midev->unlock_marker);
+-		spin_unlock(&midev->tx_queue.lock);
++	/* tx_thread picks this up independently of tx_queue */
++	if (queue_release)
+ 		wake_up(&midev->tx_wq);
+-	}
+ }
+ 
+ static const struct net_device_ops mctp_i2c_ops = {
+@@ -773,6 +967,7 @@ static struct mctp_i2c_dev *mctp_i2c_midev_init(struct net_device *dev,
+ 	complete(&midev->rx_done);
+ 	init_waitqueue_head(&midev->tx_wq);
+ 	skb_queue_head_init(&midev->tx_queue);
++	INIT_DELAYED_WORK(&midev->hold_timeout_work, mctp_i2c_hold_timeout_work);
+ 
+ 	/* Add to the parent mcli */
+ 	spin_lock_irqsave(&mcli->sel_lock, flags);
+@@ -799,6 +994,8 @@ static void mctp_i2c_midev_free(struct mctp_i2c_dev *midev)
+ 		midev->tx_thread = NULL;
+ 	}
+ 
++	cancel_delayed_work_sync(&midev->hold_timeout_work);
++
+ 	/* Unconditionally unlock on close */
+ 	mctp_i2c_unlock_reset(midev);
+ 
+-- 
+2.34.1

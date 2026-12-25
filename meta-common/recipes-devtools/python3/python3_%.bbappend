@@ -25,7 +25,22 @@ SRC_URI += "file://0001-CVE-2026-8328.patch"
 SRC_URI += "file://0001-CVE-2026-12003.patch"
 
 SRC_URI += "file://CVE-2026-3276.patch"
+
+SRC_URI += "file://CVE-2026-19553.patch"
+SRC_URI += "file://CVE-2026-19445.patch"
+SRC_URI += "file://CVE-2026-115557.patch"
+
+SRC_URI += "file://CVE-2026-15806.patch"
+
+SRC_URI += "file://CVE-2025-6075.patch"
+
+SRC_URI += "file://CVE-2026-6019.patch"
+
+SRC_URI += "file://CVE-2026-4360-prereq01-06a8c0613ee8.patch"
+SRC_URI += "file://CVE-2026-4360-prereq02-aa9eb5f757ce.patch"
+SRC_URI += "file://CVE-2026-4360-prereq03-abe6f529ff17.patch"
 SRC_URI += "file://CVE-2026-7774.patch"
-
-
 SRC_URI += "file://CVE-2026-11940.patch"
+SRC_URI += "file://CVE-2026-82049.patch"
+SRC_URI += "file://CVE-2026-4360.patch"
+SRC_URI += "file://CVE-2026-19672.patch"

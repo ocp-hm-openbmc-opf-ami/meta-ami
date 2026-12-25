@@ -1,0 +1,145 @@
+From bdb268c314651464e54219654b926278822f5525 Mon Sep 17 00:00:00 2001
+From: =?UTF-8?q?Leon=20Lin=20=28=E6=9E=97=E5=BD=A5=E5=BB=B7=29?=
+ <leonlin@ami.com>
+Date: Thu, 12 Nov 2026 22:14:15 +0800
+Subject: [PATCH] Make certificate length checking compatible with the SPDM
+ version before 1.4
+MIME-Version: 1.0
+Content-Type: text/plain; charset=UTF-8
+Content-Transfer-Encoding: 8bit
+
+Signed-off-by: Leon Lin (林彥廷) <leonlin@ami.com>
+Assisted-by: GitHub Copilot CLI:claude-sonnet-5.5
+
+Also support the larger SPDM 1.4 certificate chain size in
+libspdm_verify_cert_chain_data() and keep the root certificate lookup, so
+root_cert_buffer/root_cert_buffer_size are always initialized before use.
+
+Upstream-Status: Inappropriate [AMI specific change]
+
+---
+ include/library/spdm_crypt_lib.h              | 12 ++++++
+ library/spdm_crypt_lib/libspdm_crypt_cert.c   | 22 ++++++++-
+ .../libspdm_rsp_set_certificate_rsp.c         | 12 +++---
+ unit_test/test_spdm_crypt/test_spdm_crypt.c   | 42 +++++++++++++++++++
+ 4 files changed, 71 insertions(+), 6 deletions(-)
+
+diff --git a/include/library/spdm_crypt_lib.h b/include/library/spdm_crypt_lib.h
+index 27af673a..b584b984 100644
+--- a/include/library/spdm_crypt_lib.h
++++ b/include/library/spdm_crypt_lib.h
+@@ -1170,6 +1170,18 @@ bool libspdm_verify_certificate_chain_buffer(
+     size_t cert_chain_buffer_size,
+     bool is_requester_cert, uint8_t cert_model);
+ 
++/**
++ * Returns the length field of an SPDM certificate chain header.
++ * The field is 2 bytes followed by 2 reserved bytes before SPDM 1.4, and 4 bytes from SPDM 1.4.
++ *
++ * @param  spdm_version      One of SPDM_MESSAGE_VERSION_* macros.
++ * @param  cert_chain_header The certificate chain header.
++ *
++ * @return The total length of the certificate chain, in bytes.
++ **/
++uint32_t libspdm_get_cert_chain_length(
++    uint8_t spdm_version, const spdm_cert_chain_t *cert_chain_header);
++
+ /**
+  * Retrieve the asymmetric public key from the leaf certificate of an SPDM certificate chain,
+  * based upon negotiated asymmetric or requester asymmetric algorithm.
+diff --git a/library/spdm_crypt_lib/libspdm_crypt_cert.c b/library/spdm_crypt_lib/libspdm_crypt_cert.c
+--- a/library/spdm_crypt_lib/libspdm_crypt_cert.c
++++ b/library/spdm_crypt_lib/libspdm_crypt_cert.c
+@@ -6,6 +6,15 @@
+ 
+ #include "internal/libspdm_crypt_lib.h"
+ 
++uint32_t libspdm_get_cert_chain_length(
++    uint8_t spdm_version, const spdm_cert_chain_t *cert_chain_header)
++{
++    if (spdm_version < SPDM_MESSAGE_VERSION_14) {
++        return cert_chain_header->length & 0xFFFF;
++    }
++    return cert_chain_header->length;
++}
++
+ #if LIBSPDM_CERT_PARSE_SUPPORT
+ 
+ /**pathLenConstraint is optional.
+@@ -1909,9 +1918,16 @@
+     size_t root_cert_buffer_size;
+     const uint8_t *leaf_cert_buffer;
+     size_t leaf_cert_buffer_size;
++    size_t max_cert_chain_size;
++
++    if (spdm_version >= SPDM_MESSAGE_VERSION_14) {
++        max_cert_chain_size = SPDM_MAX_CERTIFICATE_CHAIN_SIZE_14;
++    } else {
++        max_cert_chain_size = SPDM_MAX_CERTIFICATE_CHAIN_SIZE;
++    }
+ 
+     if (cert_chain_data_size >
+-        SPDM_MAX_CERTIFICATE_CHAIN_SIZE - (sizeof(spdm_cert_chain_t) + LIBSPDM_MAX_HASH_SIZE)) {
++        max_cert_chain_size - (sizeof(spdm_cert_chain_t) + LIBSPDM_MAX_HASH_SIZE)) {
+         LIBSPDM_DEBUG((LIBSPDM_DEBUG_INFO,
+                        "!!! VerifyCertificateChainData - FAIL (chain size too large) !!!\n"));
+         return false;
+@@ -1979,7 +1995,7 @@
+     }
+ 
+     cert_chain_header = cert_chain_buffer;
+-    if (cert_chain_header->length != cert_chain_buffer_size) {
++    if (libspdm_get_cert_chain_length(spdm_version, cert_chain_header) != cert_chain_buffer_size) {
+         LIBSPDM_DEBUG((LIBSPDM_DEBUG_INFO,
+                        "!!! VerifyCertificateChainBuffer - FAIL (cert_chain->length mismatch) !!!\n"));
+         return false;
+diff --git a/library/spdm_responder_lib/libspdm_rsp_set_certificate_rsp.c b/library/spdm_responder_lib/libspdm_rsp_set_certificate_rsp.c
+index aa4c6ecc..5ade33b3 100644
+--- a/library/spdm_responder_lib/libspdm_rsp_set_certificate_rsp.c
++++ b/library/spdm_responder_lib/libspdm_rsp_set_certificate_rsp.c
+@@ -71,6 +71,7 @@ libspdm_return_t libspdm_get_response_set_certificate(libspdm_context_t *spdm_co
+ 
+     size_t root_cert_hash_size;
+     const spdm_cert_chain_t *cert_chain_header;
++    uint32_t cert_chain_length;
+ #if LIBSPDM_CERT_PARSE_SUPPORT
+     size_t cert_chain_size;
+ #endif /*LIBSPDM_CERT_PARSE_SUPPORT*/
+@@ -265,20 +266,21 @@ libspdm_return_t libspdm_get_response_set_certificate(libspdm_context_t *spdm_co
+         cert_chain = (const void*)(spdm_request + 1);
+         cert_chain_header = cert_chain;
+         full_cert_chain = cert_chain;
+-        full_cert_chain_size = cert_chain_header->length;
++        cert_chain_length = libspdm_get_cert_chain_length(spdm_version, cert_chain_header);
++        full_cert_chain_size = cert_chain_length;
+ 
+-        if (cert_chain_header->length < sizeof(spdm_cert_chain_t) + root_cert_hash_size) {
++        if (cert_chain_length < sizeof(spdm_cert_chain_t) + root_cert_hash_size) {
+             return libspdm_generate_error_response(spdm_context,
+                                                    SPDM_ERROR_CODE_INVALID_REQUEST, 0,
+                                                    response_size, response);
+         }
+-        if (cert_chain_header->length > request_size - sizeof(spdm_set_certificate_request_t)) {
++        if (cert_chain_length > request_size - sizeof(spdm_set_certificate_request_t)) {
+             return libspdm_generate_error_response(spdm_context,
+                                                    SPDM_ERROR_CODE_INVALID_REQUEST, 0,
+                                                    response_size, response);
+         }
+ 
+-        if ((cert_chain_header->length > SPDM_MAX_CERTIFICATE_CHAIN_SIZE) &&
++        if ((cert_chain_length > SPDM_MAX_CERTIFICATE_CHAIN_SIZE) &&
+             (!libspdm_is_capabilities_flag_supported(
+                  spdm_context, false, 0,
+                  SPDM_GET_CAPABILITIES_RESPONSE_FLAGS_LARGE_RESP_CAP))) {
+@@ -293,7 +295,7 @@ libspdm_return_t libspdm_get_response_set_certificate(libspdm_context_t *spdm_co
+ 
+ #if LIBSPDM_CERT_PARSE_SUPPORT
+         /*get actual cert_chain size*/
+-        cert_chain_size = cert_chain_header->length - sizeof(spdm_cert_chain_t) -
++        cert_chain_size = cert_chain_length - sizeof(spdm_cert_chain_t) -
+                           root_cert_hash_size;
+ 
+         /*check the cert_chain*/
+-- 
+2.43.0
+
